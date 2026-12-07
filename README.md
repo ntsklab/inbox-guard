@@ -51,6 +51,7 @@ Then route `/inbox` traffic to inbox-guard.
 | `TRUSTED_PROXIES` | loopback + RFC 1918/ULA | Comma-separated CIDRs or IPs of reverse proxies whose `X-Forwarded-For` is honored. Set to an empty value to trust no peer |
 | `MAX_CONCURRENT_REQUESTS` | `16` | Maximum number of POST bodies processed at once; excess requests get `503` |
 | `STATUS_ALLOWED_CIDRS` | loopback + private/CGNAT | Comma-separated CIDRs allowed to read the status page and `/metrics`. Set to an empty value to deny everyone |
+| `STATUS_AGGREGATE_DNS` | (empty) | Headless service DNS name used to merge per-pod status stats, e.g. `inbox-guard-metrics.<namespace>.svc.cluster.local` |
 | `ACTION` | `403` | HTTP status code to return when blocking (e.g. `403`, `200`) |
 | `MAX_MENTIONS` | `4` | Maximum allowed @mentions in a post |
 | `MAX_CONTENT_RATIO` | `0.9` | Max ratio of mention content to total content (0.0–1.0); requires 2+ mentions, `1.0` disables the check |
@@ -154,8 +155,11 @@ metadata:
 spec:
   type: LoadBalancer
   externalTrafficPolicy: Cluster
-  loadBalancerSourceRanges:
-    - 192.168.80.0/24
+  # Optional extra restriction. Only set this if client source addresses are
+  # always inside the listed ranges; otherwise keep the app-level
+  # STATUS_ALLOWED_CIDRS as the control.
+  # loadBalancerSourceRanges:
+  #   - 192.168.100.0/24
   selector:
     app: inbox-guard
     role: spam-filter
@@ -170,6 +174,27 @@ bounded: timestamp, type, actor domain, mention count, body size, block reason,
 and the first 160 characters of the plain-text content. Full bodies are never
 stored, and nothing is written to disk. The `top actors`/`top domains` maps are
 capped at 1000 distinct keys, so a flood of unique actors cannot grow memory.
+
+With more than one replica, set `STATUS_AGGREGATE_DNS` to the DNS name of a
+headless service that selects the pods and exposes the metrics port. Each
+request then merges the local snapshots of all pods (the page shows how many
+answered). Add the pod network to `STATUS_ALLOWED_CIDRS`; the default includes
+`10.0.0.0/8`. Use `/status.json?scope=local` to inspect a single pod.
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: inbox-guard-metrics
+spec:
+  clusterIP: None
+  selector:
+    app: inbox-guard
+  ports:
+    - name: metrics
+      port: 9090
+      targetPort: 9090
+```
 
 ## Adding custom filters
 

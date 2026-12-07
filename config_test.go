@@ -201,3 +201,14 @@ func TestLoadConfig_StatusAllowed(t *testing.T) {
 		t.Error("expected error for invalid STATUS_ALLOWED_CIDRS")
 	}
 }
+
+func TestLoadConfig_StatusAggregateDNS(t *testing.T) {
+	t.Setenv("STATUS_AGGREGATE_DNS", " inbox-guard-metrics.hollo-1.svc.cluster.local ")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig() returned error: %v", err)
+	}
+	if cfg.statusAggDNS != "inbox-guard-metrics.hollo-1.svc.cluster.local" {
+		t.Errorf("statusAggDNS = %q", cfg.statusAggDNS)
+	}
+}

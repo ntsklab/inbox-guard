@@ -1,14 +1,18 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"html"
 	"html/template"
+	"io"
+	"net"
 	"net/http"
 	"net/netip"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -61,6 +65,11 @@ type statusStore struct {
 	mu      sync.Mutex
 	started time.Time
 	version string
+
+	// Peer aggregation: when aggregateDNS is set, the page sums the local
+	// snapshots of every pod behind the headless metrics service.
+	aggregateDNS string
+	metricsPort  int
 
 	total   int64
 	passed  int64
@@ -174,6 +183,7 @@ type hourEntry struct {
 
 type statusSnapshot struct {
 	Version   string       `json:"version"`
+	Pods      int          `json:"pods"`
 	Now       string       `json:"now"`
 	Started   string       `json:"started"`
 	Uptime    string       `json:"uptime"`
@@ -191,6 +201,7 @@ type statusSnapshot struct {
 }
 
 type recentView struct {
+	Unix     int64  `json:"unix"`
 	Time     string `json:"time"`
 	Status   string `json:"status"`
 	Type     string `json:"type"`
@@ -231,6 +242,7 @@ func (s *statusStore) snapshot() statusSnapshot {
 	now := time.Now()
 	snap := statusSnapshot{
 		Version: s.version,
+		Pods:    1,
 		Now:     now.In(displayZone).Format("2006-01-02 15:04:05 JST"),
 		Started: s.started.In(displayZone).Format("2006-01-02 15:04:05 JST"),
 		Uptime:  now.Sub(s.started).Truncate(time.Second).String(),
@@ -276,6 +288,7 @@ func (s *statusStore) snapshot() statusSnapshot {
 	snap.Recent = make([]recentView, 0, len(s.recent))
 	appendEvent := func(e recvEvent) {
 		snap.Recent = append(snap.Recent, recentView{
+			Unix:     e.Time.Unix(),
 			Time:     e.Time.In(displayZone).Format("15:04:05"),
 			Status:   e.Status,
 			Type:     e.Type,
@@ -381,7 +394,7 @@ func (s *statusStore) pageHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Security-Policy",
 		"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
-	if err := statusTemplate.Execute(w, s.snapshot()); err != nil {
+	if err := statusTemplate.Execute(w, s.serveSnapshot(r)); err != nil {
 		// The status page must never take the metrics server down.
 		w.WriteHeader(http.StatusInternalServerError)
 	}
@@ -393,9 +406,170 @@ func (s *statusStore) jsonHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	enc := json.NewEncoder(w)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(s.snapshot()); err != nil {
+	if err := enc.Encode(s.serveSnapshot(r)); err != nil {
 		w.WriteHeader(http.StatusInternalServerError)
 	}
+}
+
+// serveSnapshot returns the aggregate view unless the caller asked for the
+// local pod only (?scope=local) or aggregation is disabled.
+func (s *statusStore) serveSnapshot(r *http.Request) statusSnapshot {
+	if s.aggregateDNS == "" || r.URL.Query().Get("scope") == "local" {
+		return s.snapshot()
+	}
+	return s.aggregate(r.Context())
+}
+
+// aggregate fetches the local snapshot of every pod behind the headless
+// metrics service and merges them. A failing peer is skipped; if no peer
+// answers, the local snapshot is returned.
+func (s *statusStore) aggregate(ctx context.Context) statusSnapshot {
+	ips, err := net.LookupHost(s.aggregateDNS)
+	if err != nil || len(ips) == 0 {
+		return s.snapshot()
+	}
+
+	client := &http.Client{Timeout: 1500 * time.Millisecond}
+	type result struct {
+		snap statusSnapshot
+		ok   bool
+	}
+	results := make(chan result, len(ips))
+	for _, ip := range ips {
+		go func(ip string) {
+			host := net.JoinHostPort(ip, strconv.Itoa(s.metricsPort))
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+"/status.json?scope=local", nil)
+			if err != nil {
+				results <- result{}
+				return
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				results <- result{}
+				return
+			}
+			defer resp.Body.Close()
+			if resp.StatusCode != http.StatusOK {
+				results <- result{}
+				return
+			}
+			var snap statusSnapshot
+			if err := json.NewDecoder(io.LimitReader(resp.Body, 4<<20)).Decode(&snap); err != nil {
+				results <- result{}
+				return
+			}
+			results <- result{snap: snap, ok: true}
+		}(ip)
+	}
+
+	var snaps []statusSnapshot
+	for range ips {
+		if r := <-results; r.ok {
+			snaps = append(snaps, r.snap)
+		}
+	}
+	if len(snaps) == 0 {
+		return s.snapshot()
+	}
+	return mergeSnapshots(snaps)
+}
+
+func mergeSnapshots(snaps []statusSnapshot) statusSnapshot {
+	out := snaps[0]
+	out.Pods = len(snaps)
+	out.Total, out.Passed, out.Blocked, out.Errored = 0, 0, 0, 0
+	for _, s := range snaps {
+		out.Total += s.Total
+		out.Passed += s.Passed
+		out.Blocked += s.Blocked
+		out.Errored += s.Errored
+	}
+	if out.Total > 0 {
+		out.BlockRate = fmt.Sprintf("%.1f%%", float64(out.Blocked)*100/float64(out.Total))
+	} else {
+		out.BlockRate = "0.0%"
+	}
+
+	out.Types = mergeCounts(snaps, func(s statusSnapshot) []countEntry { return s.Types }, 15, out.Total)
+	out.Reasons = mergeCounts(snaps, func(s statusSnapshot) []countEntry { return s.Reasons }, 15, out.Blocked)
+	out.Actors = mergeCounts(snaps, func(s statusSnapshot) []countEntry { return s.Actors }, statusTopActors, out.Total)
+	out.Domains = mergeCounts(snaps, func(s statusSnapshot) []countEntry { return s.Domains }, statusTopDomains, out.Total)
+	out.Hours = mergeHours(snaps)
+	out.Recent = mergeRecent(snaps)
+	return out
+}
+
+func mergeCounts(snaps []statusSnapshot, pick func(statusSnapshot) []countEntry, limit int, base int64) []countEntry {
+	sum := make(map[string]int64)
+	for _, s := range snaps {
+		for _, e := range pick(s) {
+			if e.Key != "" {
+				sum[e.Key] += e.Count
+			}
+		}
+	}
+	out := make([]countEntry, 0, len(sum))
+	for k, v := range sum {
+		e := countEntry{Key: k, Count: v}
+		if base > 0 {
+			e.Pct = float64(v) * 100 / float64(base)
+		}
+		out = append(out, e)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Count != out[j].Count {
+			return out[i].Count > out[j].Count
+		}
+		return out[i].Key < out[j].Key
+	})
+	if len(out) > limit {
+		out = out[:limit]
+	}
+	return out
+}
+
+func mergeHours(snaps []statusSnapshot) []hourEntry {
+	var out []hourEntry
+	for _, s := range snaps {
+		if len(s.Hours) != statusHours {
+			continue
+		}
+		if out == nil {
+			out = make([]hourEntry, statusHours)
+			for i := range s.Hours {
+				out[i].Label = s.Hours[i].Label
+			}
+		}
+		for i := range out {
+			out[i].Passed += s.Hours[i].Passed
+			out[i].Blocked += s.Hours[i].Blocked
+		}
+	}
+	if out == nil {
+		return nil
+	}
+	var max int64
+	for _, h := range out {
+		if v := h.Passed + h.Blocked; v > max {
+			max = v
+		}
+	}
+	for i := range out {
+		out[i].Bar = strings.Repeat("▇", barWidth(out[i].Passed+out[i].Blocked, max))
+	}
+	return out
+}
+
+func mergeRecent(snaps []statusSnapshot) []recentView {
+	var all []recentView
+	for _, s := range snaps {
+		all = append(all, s.Recent...)
+	}
+	sort.SliceStable(all, func(i, j int) bool { return all[i].Unix > all[j].Unix })
+	if len(all) > statusRecentLimit {
+		all = all[:statusRecentLimit]
+	}
+	return all
 }
 
 var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
@@ -434,7 +608,7 @@ td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
 <body>
 <main>
 <h1>inbox-guard <span class="mono">{{.Version}}</span></h1>
-<div class="sub">Started {{.Started}} · Uptime {{.Uptime}} · now {{.Now}} · auto-refresh 15s ·
+<div class="sub">Started {{.Started}} · Uptime {{.Uptime}} · now {{.Now}} · {{.Pods}} pod(s) · auto-refresh 15s ·
 <a href="/status.json">JSON</a> · <a href="/metrics">Prometheus</a></div>
 
 <div class="cards">

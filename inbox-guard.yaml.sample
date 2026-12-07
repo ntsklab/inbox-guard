@@ -72,7 +72,10 @@ spec:
             # Networks allowed to read the status page and /metrics. Defaults
             # to loopback + private/CGNAT ranges; empty denies everyone.
             - name: STATUS_ALLOWED_CIDRS
-              value: "192.168.80.0/24,10.0.0.0/8,127.0.0.0/8"
+              value: "127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,100.64.0.0/10"
+            # Merge status stats across replicas through this headless service.
+            - name: STATUS_AGGREGATE_DNS
+              value: "inbox-guard-metrics.<NAMESPACE>.svc.cluster.local"
           securityContext:
             runAsNonRoot: true
             runAsUser: 65534
@@ -132,6 +135,23 @@ spec:
       port: 9090
       targetPort: 9090
 ---
+# Headless service used by STATUS_AGGREGATE_DNS to discover pods.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inbox-guard-metrics
+  namespace: <NAMESPACE>
+spec:
+  clusterIP: None
+  selector:
+    app: inbox-guard
+    role: spam-filter
+  ports:
+    - name: metrics
+      protocol: TCP
+      port: 9090
+      targetPort: 9090
+---
 # Operator-only status page. This is a LoadBalancer on purpose: it must be
 # reachable from the local network and never from the public internet.
 # With Cilium LB IPAM the default class assigns an address from the cluster's
@@ -147,9 +167,11 @@ spec:
   type: LoadBalancer
   # Cluster keeps the service available while a replica moves between nodes.
   externalTrafficPolicy: Cluster
-  # Second layer of protection on top of STATUS_ALLOWED_CIDRS.
-  loadBalancerSourceRanges:
-    - 192.168.80.0/24
+  # Optional extra restriction. Only enable this if your clients' *source*
+  # addresses are inside the listed ranges; Cilium may SNAT the source, in
+  # which case STATUS_ALLOWED_CIDRS is the effective control.
+  # loadBalancerSourceRanges:
+  #   - 192.168.100.0/24
   selector:
     app: inbox-guard
     role: spam-filter

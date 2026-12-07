@@ -90,6 +90,8 @@ func main() {
 	mux := http.NewServeMux()
 	slots := make(chan struct{}, cfg.maxConcurrent)
 	statusStore := newStatusStore(Version)
+	statusStore.aggregateDNS = cfg.statusAggDNS
+	statusStore.metricsPort = cfg.metricsPort
 	recordError := func(r *http.Request, reason string) {
 		statusStore.record(recvEvent{
 			Time:   time.Now(),

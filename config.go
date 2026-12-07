@@ -43,6 +43,7 @@ type config struct {
 	trustedProxies []netip.Prefix // peers allowed to set X-Forwarded-* chains
 	maxConcurrent  int            // max POST bodies processed at once
 	statusAllowed  []netip.Prefix // networks allowed to read the status page
+	statusAggDNS   string         // headless DNS name used to merge per-pod stats
 
 	// Server timeouts
 	readTimeout     time.Duration
@@ -194,6 +195,8 @@ func loadConfig() (config, error) {
 		}
 		cfg.statusAllowed = prefixes
 	}
+
+	cfg.statusAggDNS = strings.TrimSpace(os.Getenv("STATUS_AGGREGATE_DNS"))
 
 	cfg.localDomain = normalizeDomain(os.Getenv("LOCAL_DOMAIN"))
 

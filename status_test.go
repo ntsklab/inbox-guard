@@ -223,3 +223,92 @@ func TestStatusJSONHandler(t *testing.T) {
 		t.Errorf("unexpected snapshot: %+v", got)
 	}
 }
+
+func mkHours(label string, passed, blocked int64) []hourEntry {
+	out := make([]hourEntry, statusHours)
+	for i := range out {
+		out[i] = hourEntry{Label: fmt.Sprintf("%s-%02d", label, i), Passed: passed, Blocked: blocked}
+	}
+	return out
+}
+
+func TestMergeSnapshots(t *testing.T) {
+	a := statusSnapshot{
+		Version: "t", Pods: 1, Total: 3, Passed: 2, Blocked: 1,
+		Types:   []countEntry{{Key: "Create", Count: 2}, {Key: "Like", Count: 1}},
+		Reasons: []countEntry{{Key: "mentions", Count: 1}},
+		Actors:  []countEntry{{Key: "a", Count: 2}, {Key: "b", Count: 1}},
+		Domains: []countEntry{{Key: "a.example", Count: 2}},
+		Hours:   mkHours("a", 1, 0),
+		Recent:  []recentView{{Unix: 100, Time: "newer"}, {Unix: 50, Time: "older"}},
+	}
+	b := statusSnapshot{
+		Version: "t", Pods: 1, Total: 2, Passed: 1, Blocked: 1,
+		Types:   []countEntry{{Key: "Create", Count: 1}, {Key: "Announce", Count: 1}},
+		Reasons: []countEntry{{Key: "keyword", Count: 1}},
+		Actors:  []countEntry{{Key: "a", Count: 1}, {Key: "c", Count: 1}},
+		Domains: []countEntry{{Key: "b.example", Count: 2}},
+		Hours:   mkHours("b", 0, 1),
+		Recent:  []recentView{{Unix: 75, Time: "middle"}},
+	}
+
+	out := mergeSnapshots([]statusSnapshot{a, b})
+	if out.Pods != 2 || out.Total != 5 || out.Passed != 3 || out.Blocked != 2 {
+		t.Fatalf("unexpected merge: %+v", out)
+	}
+	if out.BlockRate != "40.0%" {
+		t.Errorf("block rate = %q", out.BlockRate)
+	}
+
+	types := map[string]int64{}
+	for _, e := range out.Types {
+		types[e.Key] = e.Count
+	}
+	if types["Create"] != 3 || types["Like"] != 1 || types["Announce"] != 1 {
+		t.Errorf("types not merged: %+v", out.Types)
+	}
+	if len(out.Reasons) != 2 {
+		t.Errorf("reasons not merged: %+v", out.Reasons)
+	}
+	if out.Actors[0].Key != "a" || out.Actors[0].Count != 3 {
+		t.Errorf("actors not merged: %+v", out.Actors)
+	}
+	if len(out.Hours) != statusHours || out.Hours[0].Passed != 1 || out.Hours[0].Blocked != 1 {
+		t.Errorf("hours not merged: %+v", out.Hours[0])
+	}
+	if len(out.Recent) != 3 || out.Recent[0].Unix != 100 || out.Recent[2].Unix != 50 {
+		t.Errorf("recent not merged/sorted: %+v", out.Recent)
+	}
+	if out.Recent[0].Time != "newer" {
+		t.Errorf("unexpected recent order: %+v", out.Recent)
+	}
+}
+
+func TestMergeRecentLimit(t *testing.T) {
+	mk := func(base int64) statusSnapshot {
+		var rec []recentView
+		for i := int64(0); i < 80; i++ {
+			rec = append(rec, recentView{Unix: base + i})
+		}
+		return statusSnapshot{Recent: rec}
+	}
+	out := mergeRecent([]statusSnapshot{mk(0), mk(80)})
+	if len(out) != statusRecentLimit {
+		t.Fatalf("recent = %d, want %d", len(out), statusRecentLimit)
+	}
+	if out[0].Unix != 159 {
+		t.Errorf("newest = %d, want 159", out[0].Unix)
+	}
+}
+
+func TestServeSnapshotLocalScope(t *testing.T) {
+	s := newStatusStore("t")
+	s.metricsPort = 9090
+	s.record(recvEvent{Time: time.Now(), Status: eventPassed, Type: "Create"})
+
+	req := httptest.NewRequest(http.MethodGet, "/status.json?scope=local", nil)
+	snap := s.serveSnapshot(req)
+	if snap.Pods != 1 || snap.Total != 1 {
+		t.Errorf("local scope should not aggregate: %+v", snap)
+	}
+}

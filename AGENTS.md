@@ -105,6 +105,7 @@ inbox-guard/
 | `TRUSTED_PROXIES` | No | loopback + private ranges | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` chain is honored; empty trusts no peer |
 | `MAX_CONCURRENT_REQUESTS` | No | `16` | Max POST bodies processed at once; excess requests get `503` |
 | `STATUS_ALLOWED_CIDRS` | No | loopback + private/CGNAT | Comma-separated CIDRs allowed to read the status page and `/metrics` |
+| `STATUS_AGGREGATE_DNS` | No | — | Headless service DNS name used to merge per-pod status stats |
 | `MENTION_FILTER_TARGET` | No | `always` | When to enforce the mention filter: `always`, `mentioned`, `in_reply_to`, or `mentioned_or_in_reply_to` |
 | `LOCAL_DOMAIN` | No | — | Our instance domain; required for target modes other than `always` |
 | `BLOCK_KEYWORDS` | No | — | Comma-separated keywords/URLs to block |
