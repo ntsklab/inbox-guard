@@ -42,6 +42,7 @@ type config struct {
 	// Request hardening
 	trustedProxies []netip.Prefix // peers allowed to set X-Forwarded-* chains
 	maxConcurrent  int            // max POST bodies processed at once
+	statusAllowed  []netip.Prefix // networks allowed to read the status page
 
 	// Server timeouts
 	readTimeout     time.Duration
@@ -63,6 +64,7 @@ func loadConfig() (config, error) {
 		blockDomains:    []string{},
 		trustedProxies:  defaultTrustedProxies(),
 		maxConcurrent:   16,
+		statusAllowed:   defaultStatusAllowed(),
 		readTimeout:     10 * time.Second,
 		writeTimeout:    30 * time.Second,
 		idleTimeout:     60 * time.Second,
@@ -180,6 +182,17 @@ func loadConfig() (config, error) {
 	}
 	if cfg.maxConcurrent < 1 || cfg.maxConcurrent > 4096 {
 		return config{}, fmt.Errorf("invalid MAX_CONCURRENT_REQUESTS %d: must be 1-4096", cfg.maxConcurrent)
+	}
+
+	// STATUS_ALLOWED_CIDRS limits who can read the status page and /metrics.
+	// It defaults to loopback plus private/CGNAT ranges; an empty value denies
+	// every caller, including local ones.
+	if v, ok := os.LookupEnv("STATUS_ALLOWED_CIDRS"); ok {
+		prefixes, err := parseTrustedProxies(v)
+		if err != nil {
+			return config{}, fmt.Errorf("invalid STATUS_ALLOWED_CIDRS %q: %v", v, err)
+		}
+		cfg.statusAllowed = prefixes
 	}
 
 	cfg.localDomain = normalizeDomain(os.Getenv("LOCAL_DOMAIN"))

@@ -1,0 +1,225 @@
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+)
+
+func TestStatusStoreRecord(t *testing.T) {
+	s := newStatusStore("test")
+	now := time.Now()
+
+	s.record(recvEvent{Time: now, Status: eventPassed, Type: "Create", Actor: "https://a.example/users/u", Domain: "a.example"})
+	s.record(recvEvent{Time: now, Status: eventBlocked, Type: "Create", Actor: "https://b.example/users/u", Domain: "b.example", Reason: "mentions count=5 max=4"})
+	s.record(recvEvent{Time: now, Status: eventBlocked, Type: "Like", Actor: "https://b.example/users/u", Domain: "b.example", Reason: "keyword match=spam"})
+	s.record(recvEvent{Time: now, Status: eventError, Path: "/inbox", Reason: "body_too_large"})
+
+	snap := s.snapshot()
+	if snap.Total != 4 || snap.Passed != 1 || snap.Blocked != 2 || snap.Errored != 1 {
+		t.Fatalf("unexpected totals: %+v", snap)
+	}
+	if snap.BlockRate != "50.0%" {
+		t.Errorf("block rate = %q, want 50.0%%", snap.BlockRate)
+	}
+	if len(snap.Reasons) != 2 {
+		t.Errorf("unexpected reasons: %+v", snap.Reasons)
+	}
+	seen := map[string]int64{}
+	for _, r := range snap.Reasons {
+		seen[r.Key] = r.Count
+	}
+	if seen["mentions"] != 1 || seen["keyword"] != 1 {
+		t.Errorf("unexpected reasons: %+v", snap.Reasons)
+	}
+	if len(snap.Types) != 2 {
+		t.Errorf("unexpected types: %+v", snap.Types)
+	}
+	if len(snap.Domains) != 2 || snap.Domains[0].Key != "b.example" || snap.Domains[0].Count != 2 {
+		t.Errorf("unexpected domains: %+v", snap.Domains)
+	}
+	if len(snap.Recent) != 4 || snap.Recent[0].Status != eventError {
+		t.Errorf("recent should be newest first: %+v", snap.Recent)
+	}
+}
+
+func TestStatusStoreRingAndBounds(t *testing.T) {
+	s := newStatusStore("test")
+	now := time.Now()
+
+	for i := 0; i < statusRecentLimit+25; i++ {
+		s.record(recvEvent{
+			Time:   now,
+			Status: eventPassed,
+			Actor:  fmt.Sprintf("https://host%d.example/users/u", i),
+		})
+	}
+	if len(s.recent) != statusRecentLimit {
+		t.Errorf("ring length = %d, want %d", len(s.recent), statusRecentLimit)
+	}
+	snap := s.snapshot()
+	if len(snap.Recent) != statusRecentLimit {
+		t.Errorf("snapshot recent = %d, want %d", len(snap.Recent), statusRecentLimit)
+	}
+	if snap.Recent[0].Actor != fmt.Sprintf("https://host%d.example/users/u", statusRecentLimit+24) {
+		t.Errorf("newest event = %q", snap.Recent[0].Actor)
+	}
+
+	// A flood of unique actors must not grow the map without bound.
+	for i := 0; i < statusMapLimit+500; i++ {
+		s.record(recvEvent{Time: now, Status: eventPassed, Actor: fmt.Sprintf("https://unique%d.example/u", i)})
+	}
+	if len(s.byActor) > statusMapLimit+1 {
+		t.Errorf("byActor grew to %d entries", len(s.byActor))
+	}
+	snap = s.snapshot()
+	if len(snap.Actors) != statusTopActors {
+		t.Errorf("top actors = %d, want %d", len(snap.Actors), statusTopActors)
+	}
+}
+
+func TestContentPreview(t *testing.T) {
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{"<p>Hello <b>world</b> &amp; friends</p>", "Hello world & friends"},
+		{"a < b", "a < b"},
+		{"", ""},
+	}
+	for _, c := range cases {
+		if got := contentPreview(c.in, statusPreviewRunes); got != c.want {
+			t.Errorf("contentPreview(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+
+	long := strings.Repeat("あ", statusPreviewRunes+10)
+	got := contentPreview(long, statusPreviewRunes)
+	if len([]rune(got)) != statusPreviewRunes+1 || !strings.HasSuffix(got, "…") {
+		t.Errorf("unexpected truncation: %q", got)
+	}
+}
+
+func TestActorDomain(t *testing.T) {
+	cases := map[string]string{
+		"https://Mastodon.Example/users/a": "mastodon.example",
+		"https://local.example:8443/@a":    "local.example",
+		"acct:user@local.example":          "local.example",
+		"":                                 "",
+		"not-a-url":                        "",
+	}
+	for in, want := range cases {
+		if got := actorDomain(in); got != want {
+			t.Errorf("actorDomain(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestStatusAccessMiddleware(t *testing.T) {
+	allowed := defaultStatusAllowed()
+	trusted := defaultTrustedProxies()
+	ok := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	h := statusAccessMiddleware(allowed, trusted, ok)
+
+	cases := []struct {
+		name       string
+		remoteAddr string
+		xff        string
+		want       int
+	}{
+		{"public client denied", "203.0.113.9:1000", "", http.StatusForbidden},
+		{"lan client allowed", "192.168.80.5:1000", "", http.StatusOK},
+		{"private client allowed", "10.0.0.5:1000", "", http.StatusOK},
+		{"forwarded public client denied", "10.0.0.5:1000", "203.0.113.9", http.StatusForbidden},
+		{"forwarded lan client allowed", "10.0.0.5:1000", "192.168.80.5", http.StatusOK},
+		{"untrusted peer cannot spoof", "203.0.113.9:1000", "192.168.80.5", http.StatusForbidden},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, "/", nil)
+			req.RemoteAddr = c.remoteAddr
+			if c.xff != "" {
+				req.Header.Set("X-Forwarded-For", c.xff)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != c.want {
+				t.Errorf("status = %d, want %d", rec.Code, c.want)
+			}
+		})
+	}
+
+	t.Run("empty allowlist denies everything", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodGet, "/", nil)
+		req.RemoteAddr = "127.0.0.1:1000"
+		rec := httptest.NewRecorder()
+		statusAccessMiddleware(nil, trusted, ok).ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Errorf("status = %d, want 403", rec.Code)
+		}
+	})
+}
+
+func TestStatusPageEscapingAndHeaders(t *testing.T) {
+	s := newStatusStore("test")
+	s.record(recvEvent{
+		Time:    time.Now(),
+		Status:  eventBlocked,
+		Type:    `Create<script>alert(1)</script>`,
+		Actor:   `https://evil.example/<script>alert(2)</script>`,
+		Domain:  `evil.example<script>`,
+		Reason:  `keyword match=<script>`,
+		Preview: `<script>alert(3)</script>`,
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "192.168.80.5:1234"
+	rec := httptest.NewRecorder()
+
+	h := statusAccessMiddleware(defaultStatusAllowed(), defaultTrustedProxies(),
+		http.HandlerFunc(s.pageHandler))
+	h.ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "<script>") {
+		t.Error("page must not contain an unescaped script tag")
+	}
+	if !strings.Contains(body, "&lt;script&gt;") {
+		t.Error("expected escaped content in the page")
+	}
+	if got := rec.Header().Get("Content-Security-Policy"); !strings.Contains(got, "default-src 'none'") {
+		t.Errorf("missing CSP: %q", got)
+	}
+	if got := rec.Header().Get("Cache-Control"); got != "no-store" {
+		t.Errorf("Cache-Control = %q", got)
+	}
+}
+
+func TestStatusJSONHandler(t *testing.T) {
+	s := newStatusStore("test")
+	s.record(recvEvent{Time: time.Now(), Status: eventPassed, Type: "Create", Actor: "https://a.example/u", Domain: "a.example"})
+
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(http.MethodGet, "/status.json", nil)
+	s.jsonHandler(rec, req)
+
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type = %q", ct)
+	}
+	var got statusSnapshot
+	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
+		t.Fatalf("invalid JSON: %v", err)
+	}
+	if got.Total != 1 || got.Version != "test" {
+		t.Errorf("unexpected snapshot: %+v", got)
+	}
+}

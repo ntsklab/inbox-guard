@@ -39,6 +39,8 @@ inbox-guard/
 ├── filter.go            # Filter chain builder and filter implementations
 ├── filter_test.go       # Tests for filters
 ├── metrics.go           # Request metrics (Prometheus-compatible /metrics endpoint)
+├── status.go            # Operator status page (HTML/JSON) and in-memory receive stats
+├── status_test.go       # Tests for the status store, access control and escaping
 ├── version.go           # Version variable (injected via -ldflags at build time)
 ├── filters/
 │   └── filter.go        # Filter interface and helper
@@ -56,6 +58,7 @@ inbox-guard/
 - **Config** is loaded entirely from environment variables (see `config.go`).
 - **Proxy** forwards allowed POST requests to the `BACKEND` URL; non-POST requests bypass filters entirely.
 - **Metrics** are exposed at `/metrics` in Prometheus text format. Request counts are tracked via atomic counters.
+- **Status page** is served on `METRICS_PORT` at `/` (HTML) and `/status.json`, alongside `/metrics`. It keeps the last 100 events and bounded top-N maps in memory only; access is limited by `STATUS_ALLOWED_CIDRS`.
 - **Graceful shutdown** handles SIGTERM/SIGINT, draining in-flight requests before stopping.
 
 ## Code Conventions
@@ -101,6 +104,7 @@ inbox-guard/
 | `MAX_BODY_BYTES` | No | `1048576` | Max request body size in bytes; larger requests are rejected with `413` |
 | `TRUSTED_PROXIES` | No | loopback + private ranges | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` chain is honored; empty trusts no peer |
 | `MAX_CONCURRENT_REQUESTS` | No | `16` | Max POST bodies processed at once; excess requests get `503` |
+| `STATUS_ALLOWED_CIDRS` | No | loopback + private/CGNAT | Comma-separated CIDRs allowed to read the status page and `/metrics` |
 | `MENTION_FILTER_TARGET` | No | `always` | When to enforce the mention filter: `always`, `mentioned`, `in_reply_to`, or `mentioned_or_in_reply_to` |
 | `LOCAL_DOMAIN` | No | — | Our instance domain; required for target modes other than `always` |
 | `BLOCK_KEYWORDS` | No | — | Comma-separated keywords/URLs to block |

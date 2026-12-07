@@ -15,6 +15,7 @@ Runs as a reverse proxy in front of `/inbox`. Filters messages before they reach
 - **Zero dependencies** — standard library only, ~5MB Docker image (from scratch)
 - **Health check** endpoint at `/health`
 - **Prometheus-compatible metrics** at `/metrics` on a separate port (`METRICS_PORT`, default `9090`; not exposed on the public endpoint)
+- **Status page** on the metrics port: receive counts, per-activity-type breakdown, block reasons, top domains/actors, a 24-hour view, and a bounded in-memory summary of recent activities
 
 ## Quick start
 
@@ -49,6 +50,7 @@ Then route `/inbox` traffic to inbox-guard.
 | `METRICS_PORT` | `9090` | Port for `/metrics` (separate from the public endpoint; must differ from `LISTEN_PORT`) |
 | `TRUSTED_PROXIES` | loopback + RFC 1918/ULA | Comma-separated CIDRs or IPs of reverse proxies whose `X-Forwarded-For` is honored. Set to an empty value to trust no peer |
 | `MAX_CONCURRENT_REQUESTS` | `16` | Maximum number of POST bodies processed at once; excess requests get `503` |
+| `STATUS_ALLOWED_CIDRS` | loopback + private/CGNAT | Comma-separated CIDRs allowed to read the status page and `/metrics`. Set to an empty value to deny everyone |
 | `ACTION` | `403` | HTTP status code to return when blocking (e.g. `403`, `200`) |
 | `MAX_MENTIONS` | `4` | Maximum allowed @mentions in a post |
 | `MAX_CONTENT_RATIO` | `0.9` | Max ratio of mention content to total content (0.0–1.0); requires 2+ mentions, `1.0` disables the check |
@@ -119,6 +121,55 @@ warning and falls back to `always` behavior.
   (`"object": "https://..."`) and bodies that are not valid JSON contain no
   content to inspect and pass through. HTTP Signature and actor authenticity are
   verified by the backend, not by inbox-guard.
+
+## Status page
+
+The operator-facing status page is served on `METRICS_PORT` (default `9090`),
+never on the public inbox port:
+
+| Path | Content |
+|---|---|
+| `GET /` | HTML dashboard (auto-refreshes every 15s, no JavaScript) |
+| `GET /status.json` | The same data as JSON |
+| `GET /metrics` | Prometheus text format |
+
+It shows totals, pass/block/error counts, the block rate, a per-activity-type
+breakdown, block reasons, top source domains and actors, the last 24 hours, and
+the most recent activities.
+
+Access is limited to `STATUS_ALLOWED_CIDRS` (default: loopback plus private and
+CGNAT ranges). The client address is taken from the trusted proxy chain, so a
+sender-supplied `X-Forwarded-For` cannot be used to reach it. To publish it on a
+LAN address only, add a LoadBalancer service and restrict its source range:
+
+```yaml
+apiVersion: v1
+kind: Service
+metadata:
+  name: inbox-guard-status
+  namespace: hollo-1
+  annotations:
+    # Cilium LB IPAM: pin an address from 192.168.80.0/24
+    io.cilium/lb-ipam-ips: "192.168.80.20"
+spec:
+  type: LoadBalancer
+  externalTrafficPolicy: Cluster
+  loadBalancerSourceRanges:
+    - 192.168.80.0/24
+  selector:
+    app: inbox-guard
+    role: spam-filter
+  ports:
+    - name: http
+      port: 80
+      targetPort: 9090
+```
+
+The recent-activity table is kept in memory only (last 100 events) and is
+bounded: timestamp, type, actor domain, mention count, body size, block reason,
+and the first 160 characters of the plain-text content. Full bodies are never
+stored, and nothing is written to disk. The `top actors`/`top domains` maps are
+capped at 1000 distinct keys, so a flood of unique actors cannot grow memory.
 
 ## Adding custom filters
 

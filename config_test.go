@@ -168,3 +168,36 @@ func TestLoadConfig_InvalidHardeningValues(t *testing.T) {
 		})
 	}
 }
+
+func TestLoadConfig_StatusAllowed(t *testing.T) {
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig() returned error: %v", err)
+	}
+	if len(cfg.statusAllowed) == 0 {
+		t.Error("statusAllowed default should not be empty")
+	}
+
+	t.Setenv("STATUS_ALLOWED_CIDRS", "192.168.80.0/24")
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig() returned error: %v", err)
+	}
+	if len(cfg.statusAllowed) != 1 || cfg.statusAllowed[0].String() != "192.168.80.0/24" {
+		t.Errorf("statusAllowed = %v", cfg.statusAllowed)
+	}
+
+	t.Setenv("STATUS_ALLOWED_CIDRS", "")
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig() with empty STATUS_ALLOWED_CIDRS returned error: %v", err)
+	}
+	if len(cfg.statusAllowed) != 0 {
+		t.Errorf("empty STATUS_ALLOWED_CIDRS should allow nobody, got %v", cfg.statusAllowed)
+	}
+
+	t.Setenv("STATUS_ALLOWED_CIDRS", "nope")
+	if _, err := loadConfig(); err == nil {
+		t.Error("expected error for invalid STATUS_ALLOWED_CIDRS")
+	}
+}

@@ -89,6 +89,15 @@ func main() {
 
 	mux := http.NewServeMux()
 	slots := make(chan struct{}, cfg.maxConcurrent)
+	statusStore := newStatusStore(Version)
+	recordError := func(r *http.Request, reason string) {
+		statusStore.record(recvEvent{
+			Time:   time.Now(),
+			Status: eventError,
+			Path:   r.URL.Path,
+			Reason: reason,
+		})
+	}
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -115,6 +124,7 @@ func main() {
 		if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(strings.TrimSpace(ce), "identity") {
 			logger.Warn("unsupported request content-encoding", "encoding", ce, "path", r.URL.Path)
 			trackError()
+			recordError(r, "content_encoding")
 			w.WriteHeader(http.StatusUnsupportedMediaType)
 			return
 		}
@@ -123,6 +133,7 @@ func main() {
 		if r.ContentLength > cfg.maxBodyBytes {
 			logger.Warn("request body too large", "declared", r.ContentLength, "max", cfg.maxBodyBytes, "path", r.URL.Path)
 			trackError()
+			recordError(r, "body_too_large")
 			w.WriteHeader(http.StatusRequestEntityTooLarge)
 			return
 		}
@@ -133,6 +144,7 @@ func main() {
 		if !acquireSlot(slots, time.Second) {
 			logger.Warn("too many concurrent requests", "path", r.URL.Path)
 			trackError()
+			recordError(r, "server_busy")
 			w.Header().Set("Retry-After", "1")
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -147,6 +159,7 @@ func main() {
 			// Fail closed — never forward a truncated/unreadable body.
 			logger.Warn("failed to read body", "err", err, "path", r.URL.Path)
 			trackError()
+			recordError(r, "body_read")
 			if isBodyTooLarge(err) {
 				w.WriteHeader(http.StatusRequestEntityTooLarge)
 				return
@@ -157,6 +170,24 @@ func main() {
 
 		reason, blocked, info := chain.CheckVerbose(bodyBytes, r)
 		contentMentions := countMentions(info.Content)
+		event := recvEvent{
+			Time:       time.Now(),
+			Status:     eventPassed,
+			Type:       info.ActType,
+			Actor:      info.Actor,
+			Domain:     actorDomain(info.Actor),
+			Path:       r.URL.Path,
+			BodyLen:    len(bodyBytes),
+			Mentions:   contentMentions,
+			APMentions: info.APMentions,
+			InReplyTo:  info.InReplyTo,
+			Preview:    contentPreview(info.Content, statusPreviewRunes),
+		}
+		if blocked {
+			event.Status = eventBlocked
+			event.Reason = reason
+		}
+		statusStore.record(event)
 		if blocked {
 			// Message bodies may contain DMs or PII: log them at debug only.
 			logger.Debug("blocked.body", "raw", string(bodyBytes))
@@ -213,12 +244,17 @@ func main() {
 	// /metrics is served on a separate port so that request counters are
 	// not exposed on the public inbox endpoint. Do not publish this port
 	// outside the cluster.
-	metricsMux := http.NewServeMux()
-	metricsMux.HandleFunc("GET /metrics", metricsHandler)
+	// The status page and /metrics share a private listener. Access is limited
+	// to STATUS_ALLOWED_CIDRS so a LAN-only LoadBalancer cannot leak it.
+	statusMux := http.NewServeMux()
+	statusMux.HandleFunc("GET /{$}", statusStore.pageHandler)
+	statusMux.HandleFunc("GET /status.json", statusStore.jsonHandler)
+	statusMux.HandleFunc("GET /metrics", metricsHandler)
+	statusHandler := statusAccessMiddleware(cfg.statusAllowed, cfg.trustedProxies, statusMux)
 	metricsAddr := fmt.Sprintf(":%d", cfg.metricsPort)
 	metricsSrv := &http.Server{
 		Addr:              metricsAddr,
-		Handler:           metricsMux,
+		Handler:           statusHandler,
 		ReadTimeout:       cfg.readTimeout,
 		ReadHeaderTimeout: cfg.readTimeout,
 		WriteTimeout:      cfg.writeTimeout,

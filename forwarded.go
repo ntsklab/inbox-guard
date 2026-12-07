@@ -31,6 +31,28 @@ func defaultTrustedProxies() []netip.Prefix {
 	return prefixes
 }
 
+// defaultStatusAllowedCIDRs are the networks allowed to read the status page
+// and /metrics when STATUS_ALLOWED_CIDRS is not set. This is the LAN plus
+// cluster/Tailscale ranges, never the public internet.
+var defaultStatusAllowedCIDRs = []string{
+	"127.0.0.0/8",
+	"::1/128",
+	"10.0.0.0/8",
+	"172.16.0.0/12",
+	"192.168.0.0/16",
+	"100.64.0.0/10", // CGNAT, used by Tailscale and some node networks
+	"fc00::/7",
+	"fe80::/10",
+}
+
+func defaultStatusAllowed() []netip.Prefix {
+	prefixes, err := parseTrustedProxies(strings.Join(defaultStatusAllowedCIDRs, ","))
+	if err != nil {
+		panic(err)
+	}
+	return prefixes
+}
+
 // parseTrustedProxies parses a comma-separated list of CIDR prefixes and bare
 // IP addresses. An empty list trusts nothing, which is the safest setting.
 func parseTrustedProxies(s string) ([]netip.Prefix, error) {

@@ -69,6 +69,10 @@ spec:
             # MAX_CONCURRENT_REQUESTS x MAX_BODY_BYTES x ~6.
             - name: MAX_CONCURRENT_REQUESTS
               value: "16"
+            # Networks allowed to read the status page and /metrics. Defaults
+            # to loopback + private/CGNAT ranges; empty denies everyone.
+            - name: STATUS_ALLOWED_CIDRS
+              value: "192.168.80.0/24,10.0.0.0/8,127.0.0.0/8"
           securityContext:
             runAsNonRoot: true
             runAsUser: 65534
@@ -126,4 +130,31 @@ spec:
     - name: metrics
       protocol: TCP
       port: 9090
+      targetPort: 9090
+---
+# Operator-only status page. This is a LoadBalancer on purpose: it must be
+# reachable from the local network and never from the public internet.
+# With Cilium LB IPAM the default class assigns an address from the cluster's
+# pool; pin one with the annotation below if you need a stable address.
+apiVersion: v1
+kind: Service
+metadata:
+  name: inbox-guard-status
+  namespace: <NAMESPACE>
+  # annotations:
+  #   io.cilium/lb-ipam-ips: "192.168.80.20"
+spec:
+  type: LoadBalancer
+  # Cluster keeps the service available while a replica moves between nodes.
+  externalTrafficPolicy: Cluster
+  # Second layer of protection on top of STATUS_ALLOWED_CIDRS.
+  loadBalancerSourceRanges:
+    - 192.168.80.0/24
+  selector:
+    app: inbox-guard
+    role: spam-filter
+  ports:
+    - name: http
+      protocol: TCP
+      port: 80
       targetPort: 9090
