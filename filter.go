@@ -61,6 +61,8 @@ type activityObject struct {
 	Object json.RawMessage `json:"object"`
 	To     json.RawMessage `json:"to"`
 	CC     json.RawMessage `json:"cc"`
+	BTo    json.RawMessage `json:"bto"`
+	BCC    json.RawMessage `json:"bcc"`
 }
 
 // payloadDetail holds the fields extracted from an activity's object.
@@ -73,6 +75,8 @@ type payloadDetail struct {
 	InReplyTo  json.RawMessage   `json:"inReplyTo"`
 	To         json.RawMessage   `json:"to"`
 	CC         json.RawMessage   `json:"cc"`
+	BTo        json.RawMessage   `json:"bto"`
+	BCC        json.RawMessage   `json:"bcc"`
 }
 
 // text returns the human-readable body of the object, trying content,
@@ -123,37 +127,50 @@ type payloadInfo struct {
 }
 
 func extractActor(raw json.RawMessage) string {
-	if len(raw) == 0 {
-		return ""
-	}
-	var s string
-	if err := json.Unmarshal(raw, &s); err == nil {
-		return s
-	}
-	var obj struct {
-		ID string `json:"id"`
-	}
-	if err := json.Unmarshal(raw, &obj); err == nil {
-		return obj.ID
-	}
-	return ""
+	return normalizeID(raw)
 }
 
-// normalizeID resolves a single activity field that may be a string or an
-// object with an "id".
+// normalizeID resolves an ActivityStreams link value. Per the ActivityStreams
+// vocabulary, actor/inReplyTo/to/cc/tag are all IRI-or-Link properties, so a
+// value may be a bare IRI string, an embedded object with "id", or a Link
+// object with "href". Arrays are allowed for non-functional properties; the
+// first resolvable entry is used.
 func normalizeID(raw json.RawMessage) string {
+	raw = bytes.TrimSpace(raw)
 	if len(raw) == 0 {
 		return ""
 	}
-	var s string
-	if json.Unmarshal(raw, &s) == nil {
-		return s
-	}
-	var obj struct {
-		ID string `json:"id"`
-	}
-	if json.Unmarshal(raw, &obj) == nil {
-		return obj.ID
+
+	switch raw[0] {
+	case '[':
+		var arr []json.RawMessage
+		if json.Unmarshal(raw, &arr) != nil {
+			return ""
+		}
+		for _, e := range arr {
+			if id := normalizeID(e); id != "" {
+				return id
+			}
+		}
+		return ""
+	case '"':
+		var s string
+		if json.Unmarshal(raw, &s) == nil {
+			return s
+		}
+		return ""
+	case '{':
+		var obj struct {
+			ID   string `json:"id"`
+			HRef string `json:"href"`
+		}
+		if json.Unmarshal(raw, &obj) != nil {
+			return ""
+		}
+		if obj.ID != "" {
+			return obj.ID
+		}
+		return obj.HRef
 	}
 	return ""
 }
@@ -213,6 +230,8 @@ func parsePayload(body []byte) payloadInfo {
 
 	info.ToCC = append(info.ToCC, parseRecipients(act.To)...)
 	info.ToCC = append(info.ToCC, parseRecipients(act.CC)...)
+	info.ToCC = append(info.ToCC, parseRecipients(act.BTo)...)
+	info.ToCC = append(info.ToCC, parseRecipients(act.BCC)...)
 
 	// Object can be a string (URL), an object, or an array of either.
 	var detail payloadDetail
@@ -248,6 +267,8 @@ func parsePayload(body []byte) payloadInfo {
 	info.InReplyTo = normalizeID(detail.InReplyTo)
 	info.ToCC = append(info.ToCC, parseRecipients(detail.To)...)
 	info.ToCC = append(info.ToCC, parseRecipients(detail.CC)...)
+	info.ToCC = append(info.ToCC, parseRecipients(detail.BTo)...)
+	info.ToCC = append(info.ToCC, parseRecipients(detail.BCC)...)
 	collectMentions(detail.Tag, &info)
 
 	// Fallback: the body itself may be a direct object (Note without Create wrapper).
@@ -265,6 +286,8 @@ func parsePayload(body []byte) payloadInfo {
 		}
 		info.ToCC = append(info.ToCC, parseRecipients(d.To)...)
 		info.ToCC = append(info.ToCC, parseRecipients(d.CC)...)
+		info.ToCC = append(info.ToCC, parseRecipients(d.BTo)...)
+		info.ToCC = append(info.ToCC, parseRecipients(d.BCC)...)
 	}
 
 	return info
@@ -283,14 +306,38 @@ func getContent(body []byte) (string, string) {
 // whitespace around "=", so trivial attribute variations cannot evade it.
 func countMentions(content string) int {
 	// Detect HTML mention patterns: Mastodon uses h-card, Misskey uses mention.
-	if n := len(hCardClassRe.FindAllString(content, -1)); n > 0 {
+	if n := countMatches(hCardClassRe, content); n > 0 {
 		return n
 	}
-	if n := len(mentionClassRe.FindAllString(content, -1)); n > 0 {
+	if n := countMatches(mentionClassRe, content); n > 0 {
 		return n
 	}
 	// Fall back to plain text mention counting.
 	return countPlainMentions(content)
+}
+
+// countMatches counts non-overlapping matches without retaining them. Using
+// FindAllString would allocate a slice proportional to the input size, which
+// matters for the largest bodies accepted.
+func countMatches(re *regexp.Regexp, s string) int {
+	n := 0
+	for len(s) > 0 {
+		loc := re.FindStringIndex(s)
+		if loc == nil {
+			break
+		}
+		n++
+		if loc[1] <= loc[0] {
+			// Defensive: all patterns are non-empty, but never loop forever.
+			if loc[1] >= len(s) {
+				break
+			}
+			s = s[loc[1]+1:]
+			continue
+		}
+		s = s[loc[1]:]
+	}
+	return n
 }
 
 // trimMentionToken strips surrounding punctuation so that mentions wrapped
@@ -471,6 +518,10 @@ func (f *MentionFilter) Check(content, actor string, r *http.Request) string {
 	if mentions < minRatioMentions {
 		return ""
 	}
+	if f.maxRatio >= 1.0 {
+		// 1.0 disables the ratio check; mentionChars/total can never exceed it.
+		return ""
+	}
 	nonMention := nonMentionContent(content)
 	mentionChars := mentions * 50
 	total := mentionChars + nonMention
@@ -562,13 +613,23 @@ func hostMatches(raw, domain string) bool {
 }
 
 // acctMatches reports whether an acct string (@user@domain or user@domain)
-// belongs to the given domain.
+// belongs to the given domain. A port on the acct host is ignored, matching
+// how normalizeDomain treats LOCAL_DOMAIN.
 func acctMatches(acct, domain string) bool {
 	acct = strings.TrimPrefix(acct, "@")
-	if i := strings.LastIndex(acct, "@"); i >= 0 {
-		return strings.EqualFold(acct[i+1:], domain)
+	i := strings.LastIndex(acct, "@")
+	if i < 0 {
+		return false
 	}
-	return false
+	host := strings.TrimSuffix(acct[i+1:], ".")
+	// Strip a :port suffix. A bare IPv6 literal has multiple colons and is
+	// left untouched.
+	if strings.Count(host, ":") == 1 {
+		if j := strings.LastIndex(host, ":"); j > 0 {
+			host = host[:j]
+		}
+	}
+	return strings.EqualFold(host, domain)
 }
 
 // plainMentionMatches reports whether content contains a plain text
@@ -655,8 +716,11 @@ func (f *DomainFilter) Check(content, actor string, r *http.Request) string {
 		}
 	}
 	if content != "" {
+		// Decode HTML entities once so "spam&#46;example.com" is matched the
+		// same way the keyword filter treats entity-obfuscated text.
+		decoded := html.UnescapeString(content)
 		for _, d := range f.domains {
-			if domainInContent(content, d) {
+			if domainInContent(decoded, d) {
 				return filters.Reason("domain_in_content", "domain", d)
 			}
 		}

@@ -910,3 +910,86 @@ func TestMentionFilter_TargetWithoutLocalDomain(t *testing.T) {
 		t.Error("target mode without LOCAL_DOMAIN should fall back to 'always' behavior")
 	}
 }
+
+// ── Test: ActivityStreams link forms and obfuscation hardening ──────────────
+
+func TestNormalizeID_LinkForms(t *testing.T) {
+	cases := []struct {
+		raw  string
+		want string
+	}{
+		{`"https://a.example/x"`, "https://a.example/x"},
+		{`{"id":"https://a.example/id"}`, "https://a.example/id"},
+		{`{"type":"Link","href":"https://a.example/href"}`, "https://a.example/href"},
+		{`{"id":"https://a.example/id","href":"https://a.example/href"}`, "https://a.example/id"},
+		{`[{"type":"Link","href":"https://a.example/1"},"https://a.example/2"]`, "https://a.example/1"},
+		{`null`, ""},
+		{`123`, ""},
+		{`{}`, ""},
+	}
+	for _, c := range cases {
+		if got := normalizeID([]byte(c.raw)); got != c.want {
+			t.Errorf("normalizeID(%s) = %q, want %q", c.raw, got, c.want)
+		}
+	}
+}
+
+func TestParsePayload_InReplyToLinkHref(t *testing.T) {
+	// ActivityStreams allows a Link object for link properties.
+	body := `{
+		"type": "Create",
+		"actor": {"type": "Link", "href": "https://remote.example.com/@x"},
+		"object": {
+			"type": "Note",
+			"inReplyTo": {"type": "Link", "href": "https://local.example.com/notes/1"},
+			"content": "hi"
+		}
+	}`
+	info := parsePayload([]byte(body))
+	if info.Actor != "https://remote.example.com/@x" {
+		t.Errorf("actor href not resolved: %q", info.Actor)
+	}
+	if info.InReplyTo != "https://local.example.com/notes/1" {
+		t.Errorf("inReplyTo href not resolved: %q", info.InReplyTo)
+	}
+}
+
+func TestParsePayload_BToBCC(t *testing.T) {
+	body := `{
+		"type": "Create",
+		"actor": "https://remote.example.com/@x",
+		"bto": ["https://local.example.com/users/1"],
+		"object": {"type": "Note", "content": "hi"}
+	}`
+	info := parsePayload([]byte(body))
+	found := false
+	for _, u := range info.ToCC {
+		if u == "https://local.example.com/users/1" {
+			found = true
+		}
+	}
+	if !found {
+		t.Errorf("bto recipients should be collected, got %v", info.ToCC)
+	}
+}
+
+func TestDomainFilter_HTMLEntityObfuscation(t *testing.T) {
+	f := &DomainFilter{domains: []string{"spam.example.com"}}
+	content := `visit spam&#46;example&#46;com for free stuff`
+	if reason := f.Check(content, "", nil); reason == "" {
+		t.Error("entity-obfuscated blocked domain should be detected")
+	}
+	// A lookalike must still not match.
+	if reason := f.Check(`visit notspam.example.com`, "", nil); reason != "" {
+		t.Errorf("lookalike domain should not match: %s", reason)
+	}
+}
+
+func TestAcctMatches_Port(t *testing.T) {
+	if !acctMatches("@x@local.example.com:8443", "local.example.com") {
+		t.Error("acct host with a port should match the bare domain")
+	}
+	if acctMatches("@x@local.example.com:8443", "other.example.com") {
+		t.Error("acct host with a port should not match another domain")
+	}
+}
