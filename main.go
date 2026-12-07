@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -13,10 +14,34 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 )
 
 func isBodyTooLarge(err error) bool {
-	return err != nil && strings.Contains(err.Error(), "request body too large")
+	var maxErr *http.MaxBytesError
+	return errors.As(err, &maxErr)
+}
+
+// acquireSlot takes one concurrency slot, waiting briefly for a burst to
+// drain. It returns false when the server is saturated.
+func acquireSlot(slots chan struct{}, wait time.Duration) bool {
+	select {
+	case slots <- struct{}{}:
+		return true
+	default:
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case slots <- struct{}{}:
+		return true
+	case <-timer.C:
+		return false
+	}
+}
+
+func releaseSlot(slots chan struct{}) {
+	<-slots
 }
 
 func main() {
@@ -63,6 +88,7 @@ func main() {
 	}
 
 	mux := http.NewServeMux()
+	slots := make(chan struct{}, cfg.maxConcurrent)
 
 	mux.HandleFunc("GET /health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusOK)
@@ -71,11 +97,47 @@ func main() {
 
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		trackRequest()
+
+		// Never forward a client-supplied client address. Must run before the
+		// request reaches the proxy in either branch below.
+		sanitizeForwardedHeaders(r, cfg.trustedProxies)
+
 		if r.Method != http.MethodPost || r.Body == nil {
 			trackProxied()
 			proxy.ServeHTTP(w, r)
 			return
 		}
+
+		// A content-encoded body cannot be inspected without changing the
+		// bytes the backend verifies against its HTTP Signature digest, so
+		// reject it instead of forwarding something the filters never saw.
+		// ActivityPub peers send uncompressed JSON.
+		if ce := r.Header.Get("Content-Encoding"); ce != "" && !strings.EqualFold(strings.TrimSpace(ce), "identity") {
+			logger.Warn("unsupported request content-encoding", "encoding", ce, "path", r.URL.Path)
+			trackError()
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			return
+		}
+
+		// Reject on the declared size before taking a slot or reading anything.
+		if r.ContentLength > cfg.maxBodyBytes {
+			logger.Warn("request body too large", "declared", r.ContentLength, "max", cfg.maxBodyBytes, "path", r.URL.Path)
+			trackError()
+			w.WriteHeader(http.StatusRequestEntityTooLarge)
+			return
+		}
+
+		// Bound the number of bodies held in memory at once. The body and the
+		// filter copies are several times MAX_BODY_BYTES, so unbounded
+		// concurrency would let a few large requests exhaust the container.
+		if !acquireSlot(slots, time.Second) {
+			logger.Warn("too many concurrent requests", "path", r.URL.Path)
+			trackError()
+			w.Header().Set("Retry-After", "1")
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		defer releaseSlot(slots)
 
 		bodyBytes, err := io.ReadAll(http.MaxBytesReader(w, r.Body, cfg.maxBodyBytes))
 		if cerr := r.Body.Close(); cerr != nil {
@@ -139,11 +201,13 @@ func main() {
 
 	addr := fmt.Sprintf(":%d", cfg.listenPort)
 	srv := &http.Server{
-		Addr:         addr,
-		Handler:      handler,
-		ReadTimeout:  cfg.readTimeout,
-		WriteTimeout: cfg.writeTimeout,
-		IdleTimeout:  cfg.idleTimeout,
+		Addr:              addr,
+		Handler:           handler,
+		ReadTimeout:       cfg.readTimeout,
+		ReadHeaderTimeout: cfg.readTimeout,
+		WriteTimeout:      cfg.writeTimeout,
+		IdleTimeout:       cfg.idleTimeout,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	// /metrics is served on a separate port so that request counters are
@@ -153,11 +217,13 @@ func main() {
 	metricsMux.HandleFunc("GET /metrics", metricsHandler)
 	metricsAddr := fmt.Sprintf(":%d", cfg.metricsPort)
 	metricsSrv := &http.Server{
-		Addr:         metricsAddr,
-		Handler:      metricsMux,
-		ReadTimeout:  cfg.readTimeout,
-		WriteTimeout: cfg.writeTimeout,
-		IdleTimeout:  cfg.idleTimeout,
+		Addr:              metricsAddr,
+		Handler:           metricsMux,
+		ReadTimeout:       cfg.readTimeout,
+		ReadHeaderTimeout: cfg.readTimeout,
+		WriteTimeout:      cfg.writeTimeout,
+		IdleTimeout:       cfg.idleTimeout,
+		MaxHeaderBytes:    64 << 10,
 	}
 
 	logger.Info("inbox-guard starting", "version", Version, "addr", addr, "backend", cfg.backend, "metrics_addr", metricsAddr)

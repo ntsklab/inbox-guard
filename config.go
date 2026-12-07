@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log/slog"
 	"math"
+	"net/netip"
 	"net/url"
 	"os"
 	"strconv"
@@ -38,6 +39,10 @@ type config struct {
 	localDomain   string // our own instance domain
 	mentionTarget string // always | mentioned | in_reply_to | mentioned_or_in_reply_to
 
+	// Request hardening
+	trustedProxies []netip.Prefix // peers allowed to set X-Forwarded-* chains
+	maxConcurrent  int            // max POST bodies processed at once
+
 	// Server timeouts
 	readTimeout     time.Duration
 	writeTimeout    time.Duration
@@ -56,6 +61,8 @@ func loadConfig() (config, error) {
 		maxBodyBytes:    1 << 20, // 1 MiB
 		blockKeywords:   []string{},
 		blockDomains:    []string{},
+		trustedProxies:  defaultTrustedProxies(),
+		maxConcurrent:   16,
 		readTimeout:     10 * time.Second,
 		writeTimeout:    30 * time.Second,
 		idleTimeout:     60 * time.Second,
@@ -145,13 +152,34 @@ func loadConfig() (config, error) {
 	if v := os.Getenv("BLOCK_KEYWORDS"); v != "" {
 		cfg.blockKeywords = splitAndClean(v)
 	}
-
 	if v := os.Getenv("BLOCK_DOMAINS"); v != "" {
 		for _, d := range splitAndClean(v) {
 			if nd := normalizeDomain(d); nd != "" {
 				cfg.blockDomains = append(cfg.blockDomains, nd)
 			}
 		}
+	}
+
+	// TRUSTED_PROXIES defaults to loopback plus private ranges. Setting it to
+	// an empty value disables trust entirely, so X-Forwarded-For from a
+	// non-trusted peer is ignored (see sanitizeForwardedHeaders).
+	if v, ok := os.LookupEnv("TRUSTED_PROXIES"); ok {
+		prefixes, err := parseTrustedProxies(v)
+		if err != nil {
+			return config{}, fmt.Errorf("invalid TRUSTED_PROXIES %q: %v", v, err)
+		}
+		cfg.trustedProxies = prefixes
+	}
+
+	if v := os.Getenv("MAX_CONCURRENT_REQUESTS"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil {
+			return config{}, fmt.Errorf("invalid MAX_CONCURRENT_REQUESTS %q: must be an integer", v)
+		}
+		cfg.maxConcurrent = n
+	}
+	if cfg.maxConcurrent < 1 || cfg.maxConcurrent > 4096 {
+		return config{}, fmt.Errorf("invalid MAX_CONCURRENT_REQUESTS %d: must be 1-4096", cfg.maxConcurrent)
 	}
 
 	cfg.localDomain = normalizeDomain(os.Getenv("LOCAL_DOMAIN"))

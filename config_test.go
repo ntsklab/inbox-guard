@@ -1,6 +1,9 @@
 package main
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+)
 
 func TestLoadConfig_Defaults(t *testing.T) {
 	cfg, err := loadConfig()
@@ -110,5 +113,58 @@ func TestLoadConfig_LocalDomain(t *testing.T) {
 		if cfg.localDomain != c.want {
 			t.Errorf("LOCAL_DOMAIN=%q → localDomain=%q, want %q", c.env, cfg.localDomain, c.want)
 		}
+	}
+}
+
+func TestLoadConfig_RequestHardeningDefaults(t *testing.T) {
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig() returned error: %v", err)
+	}
+	if cfg.maxConcurrent != 16 {
+		t.Errorf("maxConcurrent default = %d, want 16", cfg.maxConcurrent)
+	}
+	if len(cfg.trustedProxies) == 0 {
+		t.Error("trustedProxies default should not be empty")
+	}
+}
+
+func TestLoadConfig_TrustedProxies(t *testing.T) {
+	t.Setenv("TRUSTED_PROXIES", "10.0.0.0/8,203.0.113.7")
+	cfg, err := loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig() returned error: %v", err)
+	}
+	if len(cfg.trustedProxies) != 2 {
+		t.Errorf("trustedProxies = %v, want 2 prefixes", cfg.trustedProxies)
+	}
+
+	t.Setenv("TRUSTED_PROXIES", "")
+	cfg, err = loadConfig()
+	if err != nil {
+		t.Fatalf("loadConfig() with empty TRUSTED_PROXIES returned error: %v", err)
+	}
+	if len(cfg.trustedProxies) != 0 {
+		t.Errorf("empty TRUSTED_PROXIES should trust nothing, got %v", cfg.trustedProxies)
+	}
+}
+
+func TestLoadConfig_InvalidHardeningValues(t *testing.T) {
+	cases := []map[string]string{
+		{"TRUSTED_PROXIES": "not-a-cidr"},
+		{"TRUSTED_PROXIES": "10.0.0.0/99"},
+		{"MAX_CONCURRENT_REQUESTS": "0"},
+		{"MAX_CONCURRENT_REQUESTS": "many"},
+		{"MAX_CONCURRENT_REQUESTS": "5000"},
+	}
+	for _, env := range cases {
+		t.Run(fmt.Sprint(env), func(t *testing.T) {
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := loadConfig(); err == nil {
+				t.Errorf("expected error for %v, got nil", env)
+			}
+		})
 	}
 }
