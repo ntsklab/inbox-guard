@@ -1,9 +1,11 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	_ "embed"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"html/template"
@@ -68,10 +70,13 @@ type statusStore struct {
 	started time.Time
 	version string
 
-	// Peer aggregation: when aggregateDNS is set, the page sums the local
-	// snapshots of every pod behind the headless metrics service.
+	// Peer aggregation: when aggregateDNS is set, the page and the SSE stream
+	// merge the local views of every pod behind the headless metrics service.
 	aggregateDNS string
 	metricsPort  int
+	podName      string
+	// peerURLs overrides DNS resolution; used by tests and as a seam.
+	peerURLs func() ([]string, error)
 
 	total   int64
 	passed  int64
@@ -96,12 +101,21 @@ func newStatusStore(version string) *statusStore {
 	return &statusStore{
 		started:     time.Now(),
 		version:     version,
+		podName:     localHostname(),
 		byType:      make(map[string]int64),
 		byReason:    make(map[string]int64),
 		byActor:     make(map[string]int64),
 		byDomain:    make(map[string]int64),
 		subscribers: make(map[chan recentView]struct{}),
 	}
+}
+
+func localHostname() string {
+	host, err := os.Hostname()
+	if err != nil || host == "" {
+		return "unknown"
+	}
+	return host
 }
 
 // incBounded increments a counter, keeping the map size bounded so a flood of
@@ -439,18 +453,38 @@ func (s *statusStore) jsonHandler(w http.ResponseWriter, r *http.Request) {
 // serveSnapshot returns the aggregate view unless the caller asked for the
 // local pod only (?scope=local) or aggregation is disabled.
 func (s *statusStore) serveSnapshot(r *http.Request) statusSnapshot {
-	if s.aggregateDNS == "" || r.URL.Query().Get("scope") == "local" {
+	if !s.aggregateEnabled() || r.URL.Query().Get("scope") == "local" {
 		return s.snapshot()
 	}
 	return s.aggregate(r.Context())
+}
+
+func (s *statusStore) aggregateEnabled() bool {
+	return s.aggregateDNS != "" || s.peerURLs != nil
+}
+
+// peerBaseURLs returns the base URL of every pod whose local view is merged.
+func (s *statusStore) peerBaseURLs() ([]string, error) {
+	if s.peerURLs != nil {
+		return s.peerURLs()
+	}
+	ips, err := net.LookupHost(s.aggregateDNS)
+	if err != nil {
+		return nil, err
+	}
+	urls := make([]string, 0, len(ips))
+	for _, ip := range ips {
+		urls = append(urls, "http://"+net.JoinHostPort(ip, strconv.Itoa(s.metricsPort)))
+	}
+	return urls, nil
 }
 
 // aggregate fetches the local snapshot of every pod behind the headless
 // metrics service and merges them. A failing peer is skipped; if no peer
 // answers, the local snapshot is returned.
 func (s *statusStore) aggregate(ctx context.Context) statusSnapshot {
-	ips, err := net.LookupHost(s.aggregateDNS)
-	if err != nil || len(ips) == 0 {
+	urls, err := s.peerBaseURLs()
+	if err != nil || len(urls) == 0 {
 		return s.snapshot()
 	}
 
@@ -459,11 +493,10 @@ func (s *statusStore) aggregate(ctx context.Context) statusSnapshot {
 		snap statusSnapshot
 		ok   bool
 	}
-	results := make(chan result, len(ips))
-	for _, ip := range ips {
-		go func(ip string) {
-			host := net.JoinHostPort(ip, strconv.Itoa(s.metricsPort))
-			req, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+host+"/status.json?scope=local", nil)
+	results := make(chan result, len(urls))
+	for _, base := range urls {
+		go func(base string) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/status.json?scope=local", nil)
 			if err != nil {
 				results <- result{}
 				return
@@ -484,11 +517,11 @@ func (s *statusStore) aggregate(ctx context.Context) statusSnapshot {
 				return
 			}
 			results <- result{snap: snap, ok: true}
-		}(ip)
+		}(base)
 	}
 
 	var snaps []statusSnapshot
-	for range ips {
+	for range urls {
 		if r := <-results; r.ok {
 			snaps = append(snaps, r.snap)
 		}
@@ -620,9 +653,19 @@ func (s *statusStore) subscribe() (<-chan recentView, func()) {
 	}
 }
 
-// eventsHandler streams newly recorded activities as Server-Sent Events. It is
-// per-pod; the periodic page refresh reconciles it with the aggregate view.
+// eventsHandler streams the merged feed of every pod. With aggregation
+// disabled (or ?scope=local) it streams only this pod.
 func (s *statusStore) eventsHandler(w http.ResponseWriter, r *http.Request) {
+	if !s.aggregateEnabled() || r.URL.Query().Get("scope") == "local" {
+		s.localEventsHandler(w, r)
+		return
+	}
+	s.aggregateEventsHandler(w, r)
+}
+
+// localEventsHandler streams this pod's newly recorded activities as
+// Server-Sent Events. It is also the peer endpoint used for fan-in.
+func (s *statusStore) localEventsHandler(w http.ResponseWriter, r *http.Request) {
 	flusher, ok := w.(http.Flusher)
 	if !ok {
 		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
@@ -649,8 +692,7 @@ func (s *statusStore) eventsHandler(w http.ResponseWriter, r *http.Request) {
 		return true
 	}
 
-	host, _ := os.Hostname()
-	hello, _ := json.Marshal(map[string]string{"pod": host})
+	hello, _ := json.Marshal(map[string]any{"pod": s.podName})
 	if !write("retry: 5000\n\n") || !write("event: hello\ndata: %s\n\n", hello) {
 		return
 	}
@@ -675,6 +717,169 @@ func (s *statusStore) eventsHandler(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
+}
+
+// aggregateEventsHandler merges this pod's local feed with a stream from every
+// peer, so a client sees every inbox arrival exactly once regardless of which
+// replica served the request.
+func (s *statusStore) aggregateEventsHandler(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	urls, err := s.peerBaseURLs()
+	if err != nil || len(urls) == 0 {
+		s.localEventsHandler(w, r)
+		return
+	}
+
+	ctx, cancel := context.WithCancel(r.Context())
+	defer cancel()
+
+	// Subscribe before the handshake so no local event is lost.
+	events := make(chan []byte, 256)
+	local, unsubscribe := s.subscribe()
+	defer unsubscribe()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	rc := http.NewResponseController(w)
+	write := func(format string, args ...any) bool {
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if _, err := fmt.Fprintf(w, format, args...); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	hello, _ := json.Marshal(map[string]any{"pod": s.podName, "peers": len(urls)})
+	if !write("retry: 5000\n\n") || !write("event: hello\ndata: %s\n\n", hello) {
+		return
+	}
+
+	// One buffered fan-in channel; a slow browser drops events instead of
+	// blocking producers.
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case view := <-local:
+				data, err := json.Marshal(view)
+				if err != nil {
+					continue
+				}
+				select {
+				case events <- data:
+				default:
+				}
+			}
+		}
+	}()
+
+	for _, base := range urls {
+		go s.relayPeerEvents(ctx, base, events)
+	}
+
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case data := <-events:
+			if !write("event: activity\ndata: %s\n\n", data) {
+				return
+			}
+		case <-ping.C:
+			if !write(": ping\n\n") {
+				return
+			}
+		}
+	}
+}
+
+var errSelfPeer = errors.New("peer is self")
+
+// relayPeerEvents keeps a peer stream open for the lifetime of the client,
+// reconnecting with a bounded backoff.
+func (s *statusStore) relayPeerEvents(ctx context.Context, base string, out chan<- []byte) {
+	delay := time.Second
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		err := s.streamPeerEvents(ctx, base, out)
+		if errors.Is(err, errSelfPeer) || ctx.Err() != nil {
+			return
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(delay):
+		}
+		if delay < 10*time.Second {
+			delay *= 2
+		}
+	}
+}
+
+// streamPeerEvents reads one peer's local SSE stream and forwards activity
+// payloads. It returns errSelfPeer when the peer turns out to be this pod, so
+// the local subscription is not duplicated.
+func (s *statusStore) streamPeerEvents(ctx context.Context, base string, out chan<- []byte) error {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/events?scope=local", nil)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Accept", "text/event-stream")
+
+	client := &http.Client{}
+	resp, err := client.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Errorf("peer %s: status %d", base, resp.StatusCode)
+	}
+
+	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(make([]byte, 64*1024), 1<<20)
+	var event string
+	for scanner.Scan() {
+		line := scanner.Text()
+		switch {
+		case strings.HasPrefix(line, "event: "):
+			event = strings.TrimSpace(strings.TrimPrefix(line, "event: "))
+		case strings.HasPrefix(line, "data: "):
+			data := []byte(strings.TrimPrefix(line, "data: "))
+			switch event {
+			case "hello":
+				var hello struct {
+					Pod string `json:"pod"`
+				}
+				if json.Unmarshal(data, &hello) == nil && hello.Pod == s.podName {
+					return errSelfPeer
+				}
+			case "activity":
+				select {
+				case out <- data:
+				default:
+				}
+			}
+		case line == "":
+			event = ""
+		}
+	}
+	return scanner.Err()
 }
 
 func statusJSHandler(w http.ResponseWriter, r *http.Request) {
@@ -796,7 +1001,10 @@ const statusClientJS = `(function () {
       try {
         var d = JSON.parse(e.data);
         var el = document.getElementById("live-pod");
-        if (el && d.pod) el.textContent = d.pod;
+        if (el) {
+          if (d.peers) el.textContent = d.peers + " Pod";
+          else if (d.pod) el.textContent = d.pod;
+        }
       } catch (err) {}
     });
     es.addEventListener("activity", function (e) {

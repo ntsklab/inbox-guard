@@ -134,7 +134,7 @@ never on the public inbox port:
 |---|---|
 | `GET /` | HTML dashboard (auto-refreshes every 15s, no JavaScript needed) |
 | `GET /status.json` | The same data as JSON |
-| `GET /events` | Server-Sent Events stream of new activities (15s heartbeat) |
+| `GET /events` | Server-Sent Events stream of new activities, merged across all pods (15s heartbeat) |
 | `GET /metrics` | Prometheus text format |
 
 It shows totals, pass/block/error counts, the block rate, a per-activity-type
@@ -175,8 +175,14 @@ spec:
 With JavaScript enabled the page connects to `/events` and prepends new
 activities as they arrive, then refreshes the aggregated figures from
 `/?fragment=1` every 15 seconds. Without JavaScript it falls back to the
-15-second meta refresh. The event stream is per-pod (the header shows which pod
-is connected); the periodic refresh reconciles it with the aggregate view.
+15-second meta refresh.
+
+The event stream is merged **server-side**: the pod that serves the connection
+fans in its own feed and the local feed of every peer discovered through
+`STATUS_AGGREGATE_DNS`, so each arrival appears once regardless of which replica
+handled it. Without `STATUS_AGGREGATE_DNS` it streams only the local pod. The
+header shows the number of pods in the stream. Use `/events?scope=local` to
+follow a single pod.
 
 The layout is responsive: below 560px the live log becomes labelled, stacked
 rows and the cards collapse to two columns.

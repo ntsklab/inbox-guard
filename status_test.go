@@ -408,3 +408,69 @@ func TestStatusEventsHandler(t *testing.T) {
 		t.Errorf("unexpected activity event: %s", data)
 	}
 }
+
+func TestAggregateEventsHandler(t *testing.T) {
+	agg := newStatusStore("test")
+	agg.podName = "pod-a"
+	peer := newStatusStore("test")
+	peer.podName = "pod-b"
+
+	peerSrv := httptest.NewServer(http.HandlerFunc(peer.localEventsHandler))
+	defer peerSrv.Close()
+	agg.peerURLs = func() ([]string, error) { return []string{peerSrv.URL}, nil }
+
+	srv := httptest.NewServer(http.HandlerFunc(agg.eventsHandler))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+
+	br := bufio.NewReader(resp.Body)
+	readUntil := func(prefix string) string {
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read while waiting for %q: %v", prefix, err)
+			}
+			if strings.HasPrefix(line, prefix) {
+				return strings.TrimSpace(line)
+			}
+		}
+	}
+
+	readUntil("event: hello")
+	hello := readUntil("data: ")
+	if !strings.Contains(hello, `"peers":1`) {
+		t.Fatalf("hello = %s", hello)
+	}
+
+	// Give the peer relay time to connect before publishing.
+	time.Sleep(300 * time.Millisecond)
+
+	peer.record(recvEvent{Time: time.Now(), Status: eventBlocked, Type: "Create", Preview: "from peer"})
+	readUntil("event: activity")
+	data := readUntil("data: ")
+	if !strings.Contains(data, "from peer") {
+		t.Errorf("peer event was not merged: %s", data)
+	}
+
+	agg.record(recvEvent{Time: time.Now(), Status: eventPassed, Type: "Like", Preview: "local"})
+	readUntil("event: activity")
+	data = readUntil("data: ")
+	if !strings.Contains(data, "local") {
+		t.Errorf("local event was not merged: %s", data)
+	}
+}
