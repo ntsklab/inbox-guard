@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	_ "embed"
 	"encoding/json"
 	"fmt"
 	"html"
@@ -11,6 +12,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -84,17 +86,21 @@ type statusStore struct {
 	recent []recvEvent
 	next   int
 
+	// subscribers receive every recorded event for the SSE live tail.
+	subscribers map[chan recentView]struct{}
+
 	buckets [statusHours]hourBucket
 }
 
 func newStatusStore(version string) *statusStore {
 	return &statusStore{
-		started:  time.Now(),
-		version:  version,
-		byType:   make(map[string]int64),
-		byReason: make(map[string]int64),
-		byActor:  make(map[string]int64),
-		byDomain: make(map[string]int64),
+		started:     time.Now(),
+		version:     version,
+		byType:      make(map[string]int64),
+		byReason:    make(map[string]int64),
+		byActor:     make(map[string]int64),
+		byDomain:    make(map[string]int64),
+		subscribers: make(map[chan recentView]struct{}),
 	}
 }
 
@@ -147,6 +153,15 @@ func (s *statusStore) record(e recvEvent) {
 	}
 	if e.Status == eventBlocked {
 		incBounded(s.byReason, reasonKey(e.Reason))
+	}
+
+	// Fan out to SSE clients without ever blocking the request path.
+	view := viewOf(e)
+	for ch := range s.subscribers {
+		select {
+		case ch <- view:
+		default:
+		}
 	}
 
 	if len(s.recent) < statusRecentLimit {
@@ -262,7 +277,7 @@ func (s *statusStore) snapshot() statusSnapshot {
 	nowHour := now.Unix() / 3600
 	maxTotal := int64(0)
 	hours := make([]hourEntry, 0, statusHours)
-	for i := statusHours - 1; i >= 0; i-- {
+	for i := 0; i < statusHours; i++ {
 		h := nowHour - int64(i)
 		b := s.buckets[h%int64(statusHours)]
 		v := int64(0)
@@ -286,33 +301,36 @@ func (s *statusStore) snapshot() statusSnapshot {
 
 	// Recent events, newest first.
 	snap.Recent = make([]recentView, 0, len(s.recent))
-	appendEvent := func(e recvEvent) {
-		snap.Recent = append(snap.Recent, recentView{
-			Unix:     e.Time.Unix(),
-			Time:     e.Time.In(displayZone).Format("15:04:05"),
-			Status:   e.Status,
-			Type:     e.Type,
-			Actor:    e.Actor,
-			Domain:   e.Domain,
-			Path:     e.Path,
-			Reason:   e.Reason,
-			BodyLen:  e.BodyLen,
-			Mentions: e.Mentions,
-			Preview:  e.Preview,
-		})
-	}
 	if len(s.recent) < statusRecentLimit {
 		for i := len(s.recent) - 1; i >= 0; i-- {
-			appendEvent(s.recent[i])
+			snap.Recent = append(snap.Recent, viewOf(s.recent[i]))
 		}
 	} else {
 		for i := 0; i < statusRecentLimit; i++ {
 			idx := (s.next - 1 - i + statusRecentLimit*2) % statusRecentLimit
-			appendEvent(s.recent[idx])
+			snap.Recent = append(snap.Recent, viewOf(s.recent[idx]))
 		}
 	}
 
 	return snap
+}
+
+// viewOf converts a stored event into the shape rendered by the page, the JSON
+// endpoint and the SSE stream.
+func viewOf(e recvEvent) recentView {
+	return recentView{
+		Unix:     e.Time.Unix(),
+		Time:     e.Time.In(displayZone).Format("15:04:05"),
+		Status:   e.Status,
+		Type:     e.Type,
+		Actor:    e.Actor,
+		Domain:   e.Domain,
+		Path:     e.Path,
+		Reason:   e.Reason,
+		BodyLen:  e.BodyLen,
+		Mentions: e.Mentions,
+		Preview:  e.Preview,
+	}
 }
 
 func (b hourBucket) passedIf(h int64) int64 {
@@ -392,9 +410,16 @@ func (s *statusStore) pageHandler(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Referrer-Policy", "no-referrer")
 	w.Header().Set("Content-Security-Policy",
-		"default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
+		"default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 
-	if err := statusTemplate.Execute(w, s.serveSnapshot(r)); err != nil {
+	snap := s.serveSnapshot(r)
+	var err error
+	if r.URL.Query().Get("fragment") != "" {
+		err = statusTemplate.ExecuteTemplate(w, "content", snap)
+	} else {
+		err = statusTemplate.Execute(w, snap)
+	}
+	if err != nil {
 		// The status page must never take the metrics server down.
 		w.WriteHeader(http.StatusInternalServerError)
 	}
@@ -572,109 +597,347 @@ func mergeRecent(snaps []statusSnapshot) []recentView {
 	return all
 }
 
-var statusTemplate = template.Must(template.New("status").Parse(`<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta http-equiv="refresh" content="15">
-<title>inbox-guard status</title>
-<style>
-:root{color-scheme:dark}
-*{box-sizing:border-box}
-body{font-family:system-ui,-apple-system,"Segoe UI",sans-serif;margin:0;background:#0f1115;color:#e6e6e6}
-main{max-width:1100px;margin:0 auto;padding:24px 16px 48px}
-h1{font-size:20px;margin:0 0 4px}
-.sub{color:#9aa4b2;font-size:13px;margin-bottom:20px}
-a{color:#7cc4ff}
-.cards{display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:12px;margin-bottom:24px}
-.card{background:#171a21;border:1px solid #262b36;border-radius:10px;padding:12px 14px}
-.card .n{font-size:24px;font-weight:600}
-.card .l{color:#9aa4b2;font-size:12px;text-transform:uppercase;letter-spacing:.04em}
-h2{font-size:14px;text-transform:uppercase;letter-spacing:.06em;color:#9aa4b2;margin:28px 0 10px}
-table{width:100%;border-collapse:collapse;font-size:13px}
-th,td{text-align:left;padding:6px 8px;border-bottom:1px solid #232833;vertical-align:top}
-th{color:#9aa4b2;font-weight:500}
-td.num,th.num{text-align:right;font-variant-numeric:tabular-nums}
-.grid{display:grid;grid-template-columns:1fr 1fr;gap:24px}
-@media(max-width:760px){.grid{grid-template-columns:1fr}}
-.passed{color:#5fd38a}.blocked{color:#ff8b8b}.error{color:#f0c674}
-.bar{color:#4b7bec;font-size:11px;letter-spacing:-1px;white-space:nowrap}
-.mono{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-size:12px}
-.preview{color:#c9d1d9;max-width:520px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
-.empty{color:#6b7480;font-style:italic}
-</style>
-</head>
-<body>
-<main>
-<h1>inbox-guard <span class="mono">{{.Version}}</span></h1>
-<div class="sub">Started {{.Started}} · Uptime {{.Uptime}} · now {{.Now}} · {{.Pods}} pod(s) · auto-refresh 15s ·
-<a href="/status.json">JSON</a> · <a href="/metrics">Prometheus</a></div>
+const statusStreamBuffer = 64
+
+//go:embed dads.css
+var dadsCSS []byte
+
+//go:embed status.css
+var statusCSS []byte
+
+// subscribe registers an SSE listener. The channel is buffered and the
+// broadcaster drops events for clients that cannot keep up, so a slow browser
+// never blocks the request path.
+func (s *statusStore) subscribe() (<-chan recentView, func()) {
+	ch := make(chan recentView, statusStreamBuffer)
+	s.mu.Lock()
+	s.subscribers[ch] = struct{}{}
+	s.mu.Unlock()
+	return ch, func() {
+		s.mu.Lock()
+		delete(s.subscribers, ch)
+		s.mu.Unlock()
+	}
+}
+
+// eventsHandler streams newly recorded activities as Server-Sent Events. It is
+// per-pod; the periodic page refresh reconciles it with the aggregate view.
+func (s *statusStore) eventsHandler(w http.ResponseWriter, r *http.Request) {
+	flusher, ok := w.(http.Flusher)
+	if !ok {
+		http.Error(w, "streaming unsupported", http.StatusInternalServerError)
+		return
+	}
+
+	ch, unsubscribe := s.subscribe()
+	defer unsubscribe()
+
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	w.Header().Set("X-Accel-Buffering", "no")
+	w.WriteHeader(http.StatusOK)
+
+	rc := http.NewResponseController(w)
+	write := func(format string, args ...any) bool {
+		// A stuck client must not hold the goroutine forever.
+		_ = rc.SetWriteDeadline(time.Now().Add(10 * time.Second))
+		if _, err := fmt.Fprintf(w, format, args...); err != nil {
+			return false
+		}
+		flusher.Flush()
+		return true
+	}
+
+	host, _ := os.Hostname()
+	hello, _ := json.Marshal(map[string]string{"pod": host})
+	if !write("retry: 5000\n\n") || !write("event: hello\ndata: %s\n\n", hello) {
+		return
+	}
+
+	ping := time.NewTicker(15 * time.Second)
+	defer ping.Stop()
+	for {
+		select {
+		case <-r.Context().Done():
+			return
+		case view := <-ch:
+			data, err := json.Marshal(view)
+			if err != nil {
+				continue
+			}
+			if !write("event: activity\ndata: %s\n\n", data) {
+				return
+			}
+		case <-ping.C:
+			if !write(": ping\n\n") {
+				return
+			}
+		}
+	}
+}
+
+func statusJSHandler(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/javascript; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_, _ = io.WriteString(w, statusClientJS)
+}
+
+func staticCSSHandler(content []byte) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/css; charset=utf-8")
+		w.Header().Set("Cache-Control", "private, max-age=3600")
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		_, _ = w.Write(content)
+	}
+}
+
+func statusLabel(status string) string {
+	switch status {
+	case eventPassed:
+		return "通過"
+	case eventBlocked:
+		return "ブロック"
+	case eventError:
+		return "エラー"
+	}
+	return status
+}
+
+// statusClientJS keeps the live tail and periodically swaps in the aggregated
+// fragment. All event fields are inserted with textContent, never as HTML.
+const statusClientJS = `(function () {
+  "use strict";
+
+  var meta = document.querySelector('meta[http-equiv="refresh"]');
+  if (meta) meta.remove();
+
+  var content = document.getElementById("content");
+  var labels = { passed: "通過", blocked: "ブロック", error: "エラー" };
+
+  function toInt(id) {
+    var el = document.getElementById(id);
+    if (!el) return 0;
+    var n = parseInt(el.textContent.replace(/[^0-9]/g, ""), 10);
+    return isNaN(n) ? 0 : n;
+  }
+
+  function setInt(id, n) {
+    var el = document.getElementById(id);
+    if (el) el.textContent = String(n);
+  }
+
+  function bump(ev) {
+    var total = toInt("n-total") + 1;
+    setInt("n-total", total);
+    if (ev.status === "passed") setInt("n-passed", toInt("n-passed") + 1);
+    else if (ev.status === "blocked") setInt("n-blocked", toInt("n-blocked") + 1);
+    else setInt("n-errors", toInt("n-errors") + 1);
+    var rate = document.getElementById("n-rate");
+    if (rate) {
+      var blocked = toInt("n-blocked");
+      rate.textContent = total > 0 ? (blocked * 100 / total).toFixed(1) + "%" : "0.0%";
+    }
+  }
+
+  function cell(cls, text) {
+    var td = document.createElement("td");
+    if (cls) td.className = cls;
+    td.textContent = text;
+    return td;
+  }
+
+  function prepend(ev) {
+    var body = document.querySelector("#recent tbody");
+    if (!body) return;
+    var empty = body.querySelector(".empty-row");
+    if (empty) empty.remove();
+
+    var tr = document.createElement("tr");
+    tr.appendChild(cell("mono time", ev.time || ""));
+    tr.appendChild(cell(ev.status || "", labels[ev.status] || ev.status || ""));
+    tr.appendChild(cell("", ev.type || ""));
+    tr.appendChild(cell("mono source", ev.domain || ev.actor || ""));
+    tr.appendChild(cell("num hide-sm", String(ev.mentions || 0)));
+    tr.appendChild(cell("num hide-sm", String(ev.body_len || 0)));
+
+    var summary = document.createElement("td");
+    var preview = document.createElement("span");
+    preview.className = "preview";
+    preview.textContent = ev.preview || "(本文なし)";
+    summary.appendChild(preview);
+    if (ev.reason) {
+      var reason = document.createElement("span");
+      reason.className = "mono blocked";
+      reason.textContent = " \u2014 " + ev.reason;
+      summary.appendChild(reason);
+    }
+    tr.appendChild(summary);
+
+    body.insertBefore(tr, body.firstChild);
+    while (body.children.length > 100) body.removeChild(body.lastChild);
+  }
+
+  function refresh() {
+    if (!content) return;
+    fetch("/?fragment=1", { cache: "no-store", headers: { "Accept": "text/html" } })
+      .then(function (r) {
+        if (!r.ok) throw new Error("refresh failed");
+        return r.text();
+      })
+      .then(function (html) { content.innerHTML = html; })
+      .catch(function () {});
+  }
+
+  if (window.EventSource) {
+    var es = new EventSource("/events");
+    es.addEventListener("hello", function (e) {
+      try {
+        var d = JSON.parse(e.data);
+        var el = document.getElementById("live-pod");
+        if (el && d.pod) el.textContent = d.pod;
+      } catch (err) {}
+    });
+    es.addEventListener("activity", function (e) {
+      try {
+        var ev = JSON.parse(e.data);
+        prepend(ev);
+        bump(ev);
+      } catch (err) {}
+    });
+  }
+
+  setInterval(refresh, 15000);
+  document.addEventListener("visibilitychange", function () {
+    if (!document.hidden) refresh();
+  });
+})();
+`
+
+const statusContentHTML = `{{define "content"}}
+<p class="meta">開始 {{.Started}} ・ 稼働 {{.Uptime}} ・ 現在 {{.Now}} ・ {{.Pods}} Pod</p>
 
 <div class="cards">
-  <div class="card"><div class="n">{{.Total}}</div><div class="l">POSTs</div></div>
-  <div class="card"><div class="n passed">{{.Passed}}</div><div class="l">Passed</div></div>
-  <div class="card"><div class="n blocked">{{.Blocked}}</div><div class="l">Blocked</div></div>
-  <div class="card"><div class="n error">{{.Errored}}</div><div class="l">Errors</div></div>
-  <div class="card"><div class="n">{{.BlockRate}}</div><div class="l">Block rate</div></div>
+  <div class="card"><div class="card-label">受信</div><div class="card-value" id="n-total">{{.Total}}</div></div>
+  <div class="card"><div class="card-label">通過</div><div class="card-value passed" id="n-passed">{{.Passed}}</div></div>
+  <div class="card"><div class="card-label">ブロック</div><div class="card-value blocked" id="n-blocked">{{.Blocked}}</div></div>
+  <div class="card"><div class="card-label">エラー</div><div class="card-value error" id="n-errors">{{.Errored}}</div></div>
+  <div class="card"><div class="card-label">ブロック率</div><div class="card-value" id="n-rate">{{.BlockRate}}</div></div>
+</div>
+
+<h2 class="section-title">最近の受信 <span class="hint">メモリ内 ・ 新しい順</span></h2>
+<div class="table-wrap">
+<table id="recent">
+<thead><tr><th>時刻</th><th>状態</th><th>種別</th><th>送信元</th><th class="num hide-sm">メンション</th><th class="num hide-sm">バイト</th><th>概要</th></tr></thead>
+<tbody>
+{{range .Recent}}<tr>
+<td class="mono time">{{.Time}}</td>
+<td class="{{.Status}}">{{label .Status}}</td>
+<td>{{.Type}}</td>
+<td class="mono source" title="{{.Actor}}">{{if .Domain}}{{.Domain}}{{else}}{{.Actor}}{{end}}</td>
+<td class="num hide-sm">{{.Mentions}}</td>
+<td class="num hide-sm">{{.BodyLen}}</td>
+<td><span class="preview" title="{{.Preview}}">{{if .Preview}}{{.Preview}}{{else}}<span class="empty">(本文なし)</span>{{end}}</span>{{if .Reason}}<span class="mono blocked"> — {{.Reason}}</span>{{end}}</td>
+</tr>
+{{else}}<tr class="empty-row"><td colspan="7" class="empty">まだ受信していません</td></tr>{{end}}
+</tbody>
+</table>
+</div>
+
+<h2 class="section-title">直近24時間</h2>
+<div class="table-wrap">
+<table>
+<thead><tr><th>時刻</th><th class="num">通過</th><th class="num">ブロック</th><th class="hide-sm">量</th></tr></thead>
+<tbody>
+{{range .Hours}}<tr><td class="mono time">{{.Label}}</td><td class="num passed">{{.Passed}}</td><td class="num blocked">{{.Blocked}}</td><td class="bar hide-sm">{{.Bar}}</td></tr>{{end}}
+</tbody>
+</table>
 </div>
 
 <div class="grid">
 <div>
-<h2>Activity types</h2>
+<h2 class="section-title">アクティビティ種別</h2>
+<div class="table-wrap">
 <table>
-<tr><th>Type</th><th class="num">Count</th><th class="num">%</th></tr>
-{{range .Types}}<tr><td>{{.Key}}</td><td class="num">{{.Count}}</td><td class="num">{{printf "%.1f" .Pct}}</td></tr>
-{{else}}<tr><td colspan="3" class="empty">no data yet</td></tr>{{end}}
+<thead><tr><th>種別</th><th class="num">件数</th><th class="num">割合</th></tr></thead>
+<tbody>
+{{range .Types}}<tr><td>{{.Key}}</td><td class="num">{{.Count}}</td><td class="num">{{printf "%.1f" .Pct}}%</td></tr>
+{{else}}<tr><td colspan="3" class="empty">まだデータがありません</td></tr>{{end}}
+</tbody>
 </table>
+</div>
 
-<h2>Block reasons</h2>
+<h2 class="section-title">ブロック理由</h2>
+<div class="table-wrap">
 <table>
-<tr><th>Reason</th><th class="num">Count</th><th class="num">%</th></tr>
-{{range .Reasons}}<tr><td>{{.Key}}</td><td class="num">{{.Count}}</td><td class="num">{{printf "%.1f" .Pct}}</td></tr>
-{{else}}<tr><td colspan="3" class="empty">nothing blocked</td></tr>{{end}}
+<thead><tr><th>理由</th><th class="num">件数</th><th class="num">割合</th></tr></thead>
+<tbody>
+{{range .Reasons}}<tr><td>{{.Key}}</td><td class="num">{{.Count}}</td><td class="num">{{printf "%.1f" .Pct}}%</td></tr>
+{{else}}<tr><td colspan="3" class="empty">ブロックはありません</td></tr>{{end}}
+</tbody>
 </table>
+</div>
 </div>
 
 <div>
-<h2>Top source domains</h2>
+<h2 class="section-title">送信元ドメイン</h2>
+<div class="table-wrap">
 <table>
-<tr><th>Domain</th><th class="num">Count</th></tr>
-{{range .Domains}}<tr><td>{{.Key}}</td><td class="num">{{.Count}}</td></tr>
-{{else}}<tr><td colspan="2" class="empty">no data yet</td></tr>{{end}}
+<thead><tr><th>ドメイン</th><th class="num">件数</th></tr></thead>
+<tbody>
+{{range .Domains}}<tr><td class="wrap">{{.Key}}</td><td class="num">{{.Count}}</td></tr>
+{{else}}<tr><td colspan="2" class="empty">まだデータがありません</td></tr>{{end}}
+</tbody>
 </table>
+</div>
 
-<h2>Top actors</h2>
+<h2 class="section-title">アクター</h2>
+<div class="table-wrap">
 <table>
-<tr><th>Actor</th><th class="num">Count</th></tr>
-{{range .Actors}}<tr><td class="mono">{{.Key}}</td><td class="num">{{.Count}}</td></tr>
-{{else}}<tr><td colspan="2" class="empty">no data yet</td></tr>{{end}}
+<thead><tr><th>アクター</th><th class="num">件数</th></tr></thead>
+<tbody>
+{{range .Actors}}<tr><td class="mono wrap">{{.Key}}</td><td class="num">{{.Count}}</td></tr>
+{{else}}<tr><td colspan="2" class="empty">まだデータがありません</td></tr>{{end}}
+</tbody>
 </table>
 </div>
 </div>
+</div>
 
-<h2>Last 24 hours</h2>
-<table>
-<tr><th>Hour</th><th class="num">Passed</th><th class="num">Blocked</th><th>Volume</th></tr>
-{{range .Hours}}<tr><td class="mono">{{.Label}}</td><td class="num passed">{{.Passed}}</td><td class="num blocked">{{.Blocked}}</td><td class="bar">{{.Bar}}</td></tr>{{end}}
-</table>
+{{end}}`
 
-<h2>Recent activity (in-memory, newest first)</h2>
-<table>
-<tr><th>Time</th><th>Status</th><th>Type</th><th>Source</th><th class="num">Mentions</th><th class="num">Bytes</th><th>Summary</th></tr>
-{{range .Recent}}<tr>
-<td class="mono">{{.Time}}</td>
-<td class="{{.Status}}">{{.Status}}</td>
-<td>{{.Type}}</td>
-<td class="mono">{{if .Domain}}{{.Domain}}{{else}}{{.Actor}}{{end}}</td>
-<td class="num">{{.Mentions}}</td>
-<td class="num">{{.BodyLen}}</td>
-<td><span class="preview" title="{{.Preview}}">{{if .Preview}}{{.Preview}}{{else}}<span class="empty">(no text)</span>{{end}}</span>
-{{if .Reason}}<span class="mono blocked"> — {{.Reason}}</span>{{end}}</td>
-</tr>
-{{else}}<tr><td colspan="7" class="empty">no requests yet</td></tr>{{end}}
-</table>
+const statusPageHTML = `<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="15">
+<title>inbox-guard ステータス</title>
+<link rel="stylesheet" href="/static/dads.css">
+<link rel="stylesheet" href="/static/status.css">
+<script src="/static/status.js" defer></script>
+</head>
+<body>
+<header class="site-header">
+  <div class="container header-inner">
+    <div class="brand">inbox-guard <span class="version">{{.Version}}</span></div>
+    <div class="tools">live: <span id="live-pod" class="mono">-</span> ・ <a href="/status.json">JSON</a> ・ <a href="/metrics">Prometheus</a></div>
+  </div>
+</header>
+<main class="container">
+  <h1 class="page-title">受信ステータス</h1>
+  <noscript><p class="meta">リアルタイム更新には JavaScript が必要です。このページは 15 秒ごとに自動更新されます。</p></noscript>
+  <div id="content">
+  {{template "content" .}}
+  </div>
 </main>
+<footer class="site-footer">
+  <div class="container">デジタル庁デザインシステム（DADS）v2.18.3 のデザイントークンを使用 ・ inbox-guard</div>
+</footer>
 </body>
-</html>
-`))
+</html>`
+
+var statusTemplate = template.Must(template.New("status").Funcs(template.FuncMap{
+	"label": statusLabel,
+}).Parse(statusPageHTML + statusContentHTML))

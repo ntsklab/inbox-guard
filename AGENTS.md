@@ -39,8 +39,11 @@ inbox-guard/
 ├── filter.go            # Filter chain builder and filter implementations
 ├── filter_test.go       # Tests for filters
 ├── metrics.go           # Request metrics (Prometheus-compatible /metrics endpoint)
-├── status.go            # Operator status page (HTML/JSON) and in-memory receive stats
+├── status.go            # Operator status page (HTML/JSON/SSE) and in-memory receive stats
 ├── status_test.go       # Tests for the status store, access control and escaping
+├── status.css           # Status page layout on top of the DADS tokens
+├── dads.css             # Vendored DADS v2.18.3 tokens/base styles (MIT)
+├── LICENSE-DADS         # MIT license for the vendored DADS CSS
 ├── version.go           # Version variable (injected via -ldflags at build time)
 ├── filters/
 │   └── filter.go        # Filter interface and helper
@@ -58,7 +61,7 @@ inbox-guard/
 - **Config** is loaded entirely from environment variables (see `config.go`).
 - **Proxy** forwards allowed POST requests to the `BACKEND` URL; non-POST requests bypass filters entirely.
 - **Metrics** are exposed at `/metrics` in Prometheus text format. Request counts are tracked via atomic counters.
-- **Status page** is served on `METRICS_PORT` at `/` (HTML) and `/status.json`, alongside `/metrics`. It keeps the last 100 events and bounded top-N maps in memory only; access is limited by `STATUS_ALLOWED_CIDRS`.
+- **Status page** is served on `METRICS_PORT` at `/` (HTML) and `/status.json`, alongside `/metrics`. It keeps the last 100 events and bounded top-N maps in memory only; access is limited by `STATUS_ALLOWED_CIDRS`. New activities are pushed over SSE at `/events`; the HTML page is styled with the vendored DADS tokens.
 - **Graceful shutdown** handles SIGTERM/SIGINT, draining in-flight requests before stopping.
 
 ## Code Conventions

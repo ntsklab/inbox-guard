@@ -1,6 +1,8 @@
 package main
 
 import (
+	"bufio"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -310,5 +312,99 @@ func TestServeSnapshotLocalScope(t *testing.T) {
 	snap := s.serveSnapshot(req)
 	if snap.Pods != 1 || snap.Total != 1 {
 		t.Errorf("local scope should not aggregate: %+v", snap)
+	}
+}
+
+func TestStatusFragmentHandler(t *testing.T) {
+	s := newStatusStore("test")
+	s.record(recvEvent{Time: time.Now(), Status: eventPassed, Type: "Create"})
+
+	req := httptest.NewRequest(http.MethodGet, "/?fragment=1", nil)
+	rec := httptest.NewRecorder()
+	s.pageHandler(rec, req)
+
+	if rec.Code != http.StatusOK {
+		t.Fatalf("status = %d", rec.Code)
+	}
+	body := rec.Body.String()
+	if strings.Contains(body, "<html") || strings.Contains(body, "<body") {
+		t.Error("fragment must not contain the page shell")
+	}
+	if !strings.Contains(body, `id="n-total"`) || !strings.Contains(body, "アクティビティ種別") {
+		t.Error("fragment is missing the dashboard content")
+	}
+}
+
+func TestStatusAssets(t *testing.T) {
+	css := httptest.NewRecorder()
+	staticCSSHandler(dadsCSS)(css, httptest.NewRequest(http.MethodGet, "/static/dads.css", nil))
+	if css.Code != http.StatusOK || !strings.HasPrefix(css.Header().Get("Content-Type"), "text/css") {
+		t.Fatalf("dads.css: %d %q", css.Code, css.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(css.Body.String(), "--color-primitive-blue-50") {
+		t.Error("dads.css does not contain the DADS tokens")
+	}
+
+	js := httptest.NewRecorder()
+	statusJSHandler(js, httptest.NewRequest(http.MethodGet, "/static/status.js", nil))
+	if js.Code != http.StatusOK || !strings.HasPrefix(js.Header().Get("Content-Type"), "application/javascript") {
+		t.Fatalf("status.js: %d %q", js.Code, js.Header().Get("Content-Type"))
+	}
+	if !strings.Contains(js.Body.String(), "EventSource") {
+		t.Error("status.js does not open an EventSource")
+	}
+}
+
+func TestStatusEventsHandler(t *testing.T) {
+	s := newStatusStore("test")
+	srv := httptest.NewServer(http.HandlerFunc(s.eventsHandler))
+	defer srv.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, srv.URL, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if ct := resp.Header.Get("Content-Type"); !strings.HasPrefix(ct, "text/event-stream") {
+		t.Fatalf("Content-Type = %q", ct)
+	}
+
+	br := bufio.NewReader(resp.Body)
+	readUntil := func(prefix string) string {
+		for {
+			line, err := br.ReadString('\n')
+			if err != nil {
+				t.Fatalf("read while waiting for %q: %v", prefix, err)
+			}
+			if strings.HasPrefix(line, prefix) {
+				return strings.TrimSpace(line)
+			}
+		}
+	}
+
+	readUntil("event: hello")
+	readUntil("data: ")
+
+	s.record(recvEvent{
+		Time:    time.Now(),
+		Status:  eventBlocked,
+		Type:    "Create",
+		Actor:   "https://x.example/users/u",
+		Domain:  "x.example",
+		Reason:  "mentions count=5 max=4",
+		Preview: "spam",
+	})
+
+	readUntil("event: activity")
+	data := readUntil("data: ")
+	if !strings.Contains(data, `"status":"blocked"`) || !strings.Contains(data, `"preview":"spam"`) {
+		t.Errorf("unexpected activity event: %s", data)
 	}
 }

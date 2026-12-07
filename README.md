@@ -16,6 +16,8 @@ Runs as a reverse proxy in front of `/inbox`. Filters messages before they reach
 - **Health check** endpoint at `/health`
 - **Prometheus-compatible metrics** at `/metrics` on a separate port (`METRICS_PORT`, default `9090`; not exposed on the public endpoint)
 - **Status page** on the metrics port: receive counts, per-activity-type breakdown, block reasons, top domains/actors, a 24-hour view, and a bounded in-memory summary of recent activities
+- **Real-time log** over Server-Sent Events (`/events`) with automatic reconnect; the page falls back to a 15-second refresh without JavaScript
+- **Responsive, DADS-based UI** using the Digital Agency Design System design tokens (vendored, MIT)
 
 ## Quick start
 
@@ -130,8 +132,9 @@ never on the public inbox port:
 
 | Path | Content |
 |---|---|
-| `GET /` | HTML dashboard (auto-refreshes every 15s, no JavaScript) |
+| `GET /` | HTML dashboard (auto-refreshes every 15s, no JavaScript needed) |
 | `GET /status.json` | The same data as JSON |
+| `GET /events` | Server-Sent Events stream of new activities (15s heartbeat) |
 | `GET /metrics` | Prometheus text format |
 
 It shows totals, pass/block/error counts, the block rate, a per-activity-type
@@ -168,6 +171,19 @@ spec:
       port: 80
       targetPort: 9090
 ```
+
+With JavaScript enabled the page connects to `/events` and prepends new
+activities as they arrive, then refreshes the aggregated figures from
+`/?fragment=1` every 15 seconds. Without JavaScript it falls back to the
+15-second meta refresh. The event stream is per-pod (the header shows which pod
+is connected); the periodic refresh reconciles it with the aggregate view.
+
+The layout is responsive: below 560px the live log becomes labelled, stacked
+rows and the cards collapse to two columns.
+
+The UI uses the [Digital Agency Design System (DADS) v2.18.3](https://design.digital.go.jp/dads/)
+design tokens. `dads.css` is vendored verbatim (MIT, see `LICENSE-DADS`);
+`status.css` is the local layout layer built on those tokens.
 
 The recent-activity table is kept in memory only (last 100 events) and is
 bounded: timestamp, type, actor domain, mention count, body size, block reason,
