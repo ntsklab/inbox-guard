@@ -18,11 +18,20 @@ defaults
     timeout client 30s
     timeout server 30s
     timeout connect 5s
+    # Append the real client address to X-Forwarded-For so inbox-guard can
+    # reconstruct it. The frontend removes any client-supplied value first.
+    option forwardfor
 
 frontend https
     bind :443 ssl crt /etc/ssl/private/example.pem
     # Or behind another proxy:
     # bind :8080
+
+    # Never forward forwarding headers supplied by the client; option
+    # forwardfor appends the real peer instead.
+    http-request del-header X-Forwarded-For
+    http-request del-header X-Real-IP
+    http-request del-header Forwarded
 
     # ── inbox-guard: filter all inbox endpoints ──
 

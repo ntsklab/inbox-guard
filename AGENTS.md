@@ -99,6 +99,8 @@ inbox-guard/
 | `MAX_MENTIONS` | No | `4` | Maximum allowed @mentions |
 | `MAX_CONTENT_RATIO` | No | `0.9` | Max mention-to-content ratio (requires 2+ mentions; `1.0` disables the check) |
 | `MAX_BODY_BYTES` | No | `1048576` | Max request body size in bytes; larger requests are rejected with `413` |
+| `TRUSTED_PROXIES` | No | loopback + private ranges | Comma-separated CIDRs of reverse proxies whose `X-Forwarded-For` chain is honored; empty trusts no peer |
+| `MAX_CONCURRENT_REQUESTS` | No | `16` | Max POST bodies processed at once; excess requests get `503` |
 | `MENTION_FILTER_TARGET` | No | `always` | When to enforce the mention filter: `always`, `mentioned`, `in_reply_to`, or `mentioned_or_in_reply_to` |
 | `LOCAL_DOMAIN` | No | — | Our instance domain; required for target modes other than `always` |
 | `BLOCK_KEYWORDS` | No | — | Comma-separated keywords/URLs to block |

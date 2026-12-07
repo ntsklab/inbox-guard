@@ -41,24 +41,32 @@ jobs:
 
       - name: Compare with recorded digest
         id: changed
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
           stored=$(tr -d '[:space:]' < .golang-base-digest 2>/dev/null)
           if [ -z "$stored" ]; then
             echo "error: .golang-base-digest missing"
             exit 1
           fi
-          if [ "$stored" = "${{ steps.digest.outputs.digest }}" ]; then
+          if [ "$stored" = "$DIGEST" ]; then
             echo "base image unchanged ($stored); nothing to build"
             echo "changed=false" >> "$GITHUB_OUTPUT"
           else
-            echo "base image changed: $stored -> ${{ steps.digest.outputs.digest }}"
+            echo "base image changed: $stored -> $DIGEST"
             echo "changed=true" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Bump patch version and record digest
         id: bump
         if: steps.changed.outputs.changed == 'true'
+        env:
+          DIGEST: ${{ steps.digest.outputs.digest }}
         run: |
+          if ! printf '%s' "$DIGEST" | grep -Eq '^sha256:[0-9a-f]{64}$'; then
+            echo "invalid digest: $DIGEST"
+            exit 1
+          fi
           v=$(tr -d '[:space:]' < VERSION)
           if ! printf '%s' "$v" | grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+$'; then
             echo "VERSION is not X.Y.Z ($v); refusing to auto-bump"
@@ -70,11 +78,12 @@ jobs:
           patch=${rest#*.}
           new="${major}.${minor}.$((patch + 1))"
           printf '%s\n' "$new" > VERSION
-          echo "${{ steps.digest.outputs.digest }}" > .golang-base-digest
+          printf '%s\n' "$DIGEST" > .golang-base-digest
+          sed -i -E "s|^FROM golang:[^ ]* AS builder|FROM golang:1.26-alpine@${DIGEST} AS builder|" Dockerfile
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add VERSION .golang-base-digest
-          git commit -m "base: bump to golang:1.26-alpine ${{ steps.digest.outputs.digest }} (v${new})"
+          git add VERSION .golang-base-digest Dockerfile
+          git commit -m "base: bump to golang:1.26-alpine ${DIGEST} (v${new})"
           git push origin HEAD:main
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 

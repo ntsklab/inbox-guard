@@ -47,6 +47,8 @@ Then route `/inbox` traffic to inbox-guard.
 | `BACKEND` | **(required)** | Backend server URL to proxy to |
 | `LISTEN_PORT` | `3000` | Port to listen on |
 | `METRICS_PORT` | `9090` | Port for `/metrics` (separate from the public endpoint; must differ from `LISTEN_PORT`) |
+| `TRUSTED_PROXIES` | loopback + RFC 1918/ULA | Comma-separated CIDRs or IPs of reverse proxies whose `X-Forwarded-For` is honored. Set to an empty value to trust no peer |
+| `MAX_CONCURRENT_REQUESTS` | `16` | Maximum number of POST bodies processed at once; excess requests get `503` |
 | `ACTION` | `403` | HTTP status code to return when blocking (e.g. `403`, `200`) |
 | `MAX_MENTIONS` | `4` | Maximum allowed @mentions in a post |
 | `MAX_CONTENT_RATIO` | `0.9` | Max ratio of mention content to total content (0.0–1.0); requires 2+ mentions, `1.0` disables the check |
@@ -92,6 +94,32 @@ Modes:
 If `MENTION_FILTER_TARGET` is not `always` but `LOCAL_DOMAIN` is unset, inbox-guard logs a
 warning and falls back to `always` behavior.
 
+## Security notes
+
+- **Client address.** inbox-guard never trusts forwarding headers from an
+  untrusted peer. `X-Forwarded-For` is rebuilt by walking the chain from right
+  to left and taking the first address outside `TRUSTED_PROXIES`, so a sender
+  cannot forge its own IP. The outer proxy must append
+  (`$proxy_add_x_forwarded_for` in nginx, `option forwardfor` in HAProxy) or
+  overwrite the header; a header left untouched by the proxy is discarded.
+- `Forwarded`, `X-Real-IP`, `X-Original-URL` and `X-Rewrite-URL` are dropped or
+  rewritten. `X-Forwarded-Proto` and `X-Forwarded-Host` are preserved only when
+  the direct peer is trusted.
+- **Encoded bodies.** POST requests with a `Content-Encoding` other than
+  `identity` are rejected with `415`. The filters cannot inspect the body
+  without changing the bytes the backend verifies against the HTTP Signature
+  digest, so forwarding it would bypass filtering. ActivityPub peers send plain
+  JSON.
+- **Memory.** Bodies are capped at `MAX_BODY_BYTES` and at most
+  `MAX_CONCURRENT_REQUESTS` are processed at once; excess requests get `503`
+  with `Retry-After`. Size the container as
+  `MAX_CONCURRENT_REQUESTS × MAX_BODY_BYTES × ~6` bytes of memory.
+- The image runs as UID/GID 65534, with no shell and no writable filesystem.
+- **Known limitation.** Activities whose `object` is only a URL
+  (`"object": "https://..."`) and bodies that are not valid JSON contain no
+  content to inspect and pass through. HTTP Signature and actor authenticity are
+  verified by the backend, not by inbox-guard.
+
 ## Adding custom filters
 
 1. Create a new file in `filters/` implementing the `Filter` interface:
@@ -132,6 +160,7 @@ location /inbox {
     proxy_pass http://inbox-guard:3000;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
 }
 
 # Mastodon-style personal inboxes
@@ -141,10 +170,12 @@ location /users/ {
         proxy_pass http://inbox-guard:3000;
         proxy_set_header Host $host;
         proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto $scheme;
     }
     proxy_pass http://your-ap-server:3000;
     proxy_set_header Host $host;
     proxy_set_header X-Forwarded-For $remote_addr;
+    proxy_set_header X-Forwarded-Proto $scheme;
 }
 ```
 

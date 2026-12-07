@@ -61,13 +61,29 @@ spec:
             # Port for /metrics (separate from the public inbox endpoint; do not expose externally)
             - name: METRICS_PORT
               value: "9090"
+            # Reverse proxies whose X-Forwarded-For chain is honored. Defaults
+            # to loopback + private ranges; an empty value trusts no peer.
+            # - name: TRUSTED_PROXIES
+            #   value: "10.0.0.0/8,192.168.0.0/16"
+            # Maximum POST bodies processed at once. Size memory as
+            # MAX_CONCURRENT_REQUESTS x MAX_BODY_BYTES x ~6.
+            - name: MAX_CONCURRENT_REQUESTS
+              value: "16"
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
           resources:
             limits:
               cpu: "200m"
-              memory: "32Mi"
+              memory: "128Mi"
             requests:
               cpu: "50m"
-              memory: "16Mi"
+              memory: "32Mi"
           ports:
             - containerPort: 3000
             - containerPort: 9090
