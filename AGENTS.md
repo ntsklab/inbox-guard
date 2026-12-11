@@ -60,7 +60,7 @@ inbox-guard/
 - **Filter chain** is built in `filter.go` → `buildFilterChain()` based on config.
 - **Config** is loaded entirely from environment variables (see `config.go`).
 - **Proxy** forwards allowed POST requests to the `BACKEND` URL; non-POST requests bypass filters entirely.
-- **Metrics** are exposed at `/metrics` in Prometheus text format. Request counts are tracked via atomic counters.
+- **Metrics** are exposed at `/metrics` in Prometheus text format. Request counts are tracked via atomic counters; requests canceled by the sender are counted separately (`inbox_guard_requests_canceled_total`) from real errors.
 - **Status page** is served on `METRICS_PORT` at `/` (HTML) and `/status.json`, alongside `/metrics`. It keeps the last 100 events and bounded top-N maps in memory only; access is limited by `STATUS_ALLOWED_CIDRS`. New activities are pushed over SSE at `/events`, fanned in from every pod when `STATUS_AGGREGATE_DNS` is set; the HTML page is styled with the vendored DADS tokens.
 - **Graceful shutdown** handles SIGTERM/SIGINT, draining in-flight requests before stopping.
 

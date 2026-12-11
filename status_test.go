@@ -20,13 +20,14 @@ func TestStatusStoreRecord(t *testing.T) {
 	s.record(recvEvent{Time: now, Status: eventBlocked, Type: "Create", Actor: "https://b.example/users/u", Domain: "b.example", Reason: "mentions count=5 max=4"})
 	s.record(recvEvent{Time: now, Status: eventBlocked, Type: "Like", Actor: "https://b.example/users/u", Domain: "b.example", Reason: "keyword match=spam"})
 	s.record(recvEvent{Time: now, Status: eventError, Path: "/inbox", Reason: "body_too_large"})
+	s.record(recvEvent{Time: now, Status: eventCanceled, Path: "/inbox", Reason: "client_canceled"})
 
 	snap := s.snapshot()
-	if snap.Total != 4 || snap.Passed != 1 || snap.Blocked != 2 || snap.Errored != 1 {
+	if snap.Total != 5 || snap.Passed != 1 || snap.Blocked != 2 || snap.Errored != 1 || snap.Canceled != 1 {
 		t.Fatalf("unexpected totals: %+v", snap)
 	}
-	if snap.BlockRate != "50.0%" {
-		t.Errorf("block rate = %q, want 50.0%%", snap.BlockRate)
+	if snap.BlockRate != "40.0%" {
+		t.Errorf("block rate = %q, want 40.0%%", snap.BlockRate)
 	}
 	if len(snap.Reasons) != 2 {
 		t.Errorf("unexpected reasons: %+v", snap.Reasons)
@@ -44,7 +45,7 @@ func TestStatusStoreRecord(t *testing.T) {
 	if len(snap.Domains) != 2 || snap.Domains[0].Key != "b.example" || snap.Domains[0].Count != 2 {
 		t.Errorf("unexpected domains: %+v", snap.Domains)
 	}
-	if len(snap.Recent) != 4 || snap.Recent[0].Status != eventError {
+	if len(snap.Recent) != 5 || snap.Recent[0].Status != eventCanceled {
 		t.Errorf("recent should be newest first: %+v", snap.Recent)
 	}
 }
@@ -236,7 +237,7 @@ func mkHours(label string, passed, blocked int64) []hourEntry {
 
 func TestMergeSnapshots(t *testing.T) {
 	a := statusSnapshot{
-		Version: "t", Pods: 1, Total: 3, Passed: 2, Blocked: 1,
+		Version: "t", Pods: 1, Total: 3, Passed: 2, Blocked: 1, Canceled: 1,
 		Types:   []countEntry{{Key: "Create", Count: 2}, {Key: "Like", Count: 1}},
 		Reasons: []countEntry{{Key: "mentions", Count: 1}},
 		Actors:  []countEntry{{Key: "a", Count: 2}, {Key: "b", Count: 1}},
@@ -245,7 +246,7 @@ func TestMergeSnapshots(t *testing.T) {
 		Recent:  []recentView{{Unix: 100, Time: "newer"}, {Unix: 50, Time: "older"}},
 	}
 	b := statusSnapshot{
-		Version: "t", Pods: 1, Total: 2, Passed: 1, Blocked: 1,
+		Version: "t", Pods: 1, Total: 2, Passed: 1, Blocked: 1, Canceled: 2,
 		Types:   []countEntry{{Key: "Create", Count: 1}, {Key: "Announce", Count: 1}},
 		Reasons: []countEntry{{Key: "keyword", Count: 1}},
 		Actors:  []countEntry{{Key: "a", Count: 1}, {Key: "c", Count: 1}},
@@ -255,7 +256,7 @@ func TestMergeSnapshots(t *testing.T) {
 	}
 
 	out := mergeSnapshots([]statusSnapshot{a, b})
-	if out.Pods != 2 || out.Total != 5 || out.Passed != 3 || out.Blocked != 2 {
+	if out.Pods != 2 || out.Total != 5 || out.Passed != 3 || out.Blocked != 2 || out.Canceled != 3 {
 		t.Fatalf("unexpected merge: %+v", out)
 	}
 	if out.BlockRate != "40.0%" {

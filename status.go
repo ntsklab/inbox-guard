@@ -39,9 +39,10 @@ const (
 var displayZone = time.FixedZone("JST", 9*60*60)
 
 const (
-	eventPassed  = "passed"
-	eventBlocked = "blocked"
-	eventError   = "error"
+	eventPassed   = "passed"
+	eventBlocked  = "blocked"
+	eventError    = "error"
+	eventCanceled = "canceled"
 )
 
 type recvEvent struct {
@@ -78,10 +79,11 @@ type statusStore struct {
 	// peerURLs overrides DNS resolution; used by tests and as a seam.
 	peerURLs func() ([]string, error)
 
-	total   int64
-	passed  int64
-	blocked int64
-	errored int64
+	total    int64
+	passed   int64
+	blocked  int64
+	errored  int64
+	canceled int64
 
 	byType   map[string]int64
 	byReason map[string]int64
@@ -150,6 +152,8 @@ func (s *statusStore) record(e recvEvent) {
 		s.passed++
 	case eventBlocked:
 		s.blocked++
+	case eventCanceled:
+		s.canceled++
 	default:
 		s.errored++
 	}
@@ -220,6 +224,7 @@ type statusSnapshot struct {
 	Passed    int64        `json:"passed"`
 	Blocked   int64        `json:"blocked"`
 	Errored   int64        `json:"errored"`
+	Canceled  int64        `json:"canceled"`
 	BlockRate string       `json:"block_rate"`
 	Types     []countEntry `json:"types"`
 	Reasons   []countEntry `json:"block_reasons"`
@@ -275,7 +280,7 @@ func (s *statusStore) snapshot() statusSnapshot {
 		Now:     now.In(displayZone).Format("2006-01-02 15:04:05 JST"),
 		Started: s.started.In(displayZone).Format("2006-01-02 15:04:05 JST"),
 		Uptime:  now.Sub(s.started).Truncate(time.Second).String(),
-		Total:   s.total, Passed: s.passed, Blocked: s.blocked, Errored: s.errored,
+		Total:   s.total, Passed: s.passed, Blocked: s.blocked, Errored: s.errored, Canceled: s.canceled,
 		Types:   topCounts(s.byType, s.total, 15),
 		Reasons: topCounts(s.byReason, s.blocked, 15),
 		Actors:  topCounts(s.byActor, s.total, statusTopActors),
@@ -535,12 +540,13 @@ func (s *statusStore) aggregate(ctx context.Context) statusSnapshot {
 func mergeSnapshots(snaps []statusSnapshot) statusSnapshot {
 	out := snaps[0]
 	out.Pods = len(snaps)
-	out.Total, out.Passed, out.Blocked, out.Errored = 0, 0, 0, 0
+	out.Total, out.Passed, out.Blocked, out.Errored, out.Canceled = 0, 0, 0, 0, 0
 	for _, s := range snaps {
 		out.Total += s.Total
 		out.Passed += s.Passed
 		out.Blocked += s.Blocked
 		out.Errored += s.Errored
+		out.Canceled += s.Canceled
 	}
 	if out.Total > 0 {
 		out.BlockRate = fmt.Sprintf("%.1f%%", float64(out.Blocked)*100/float64(out.Total))
@@ -906,6 +912,8 @@ func statusLabel(status string) string {
 		return "ブロック"
 	case eventError:
 		return "エラー"
+	case eventCanceled:
+		return "キャンセル"
 	}
 	return status
 }
@@ -919,7 +927,7 @@ const statusClientJS = `(function () {
   if (meta) meta.remove();
 
   var content = document.getElementById("content");
-  var labels = { passed: "通過", blocked: "ブロック", error: "エラー" };
+  var labels = { passed: "通過", blocked: "ブロック", error: "エラー", canceled: "キャンセル" };
 
   function toInt(id) {
     var el = document.getElementById(id);
@@ -938,6 +946,7 @@ const statusClientJS = `(function () {
     setInt("n-total", total);
     if (ev.status === "passed") setInt("n-passed", toInt("n-passed") + 1);
     else if (ev.status === "blocked") setInt("n-blocked", toInt("n-blocked") + 1);
+    else if (ev.status === "canceled") setInt("n-canceled", toInt("n-canceled") + 1);
     else setInt("n-errors", toInt("n-errors") + 1);
     var rate = document.getElementById("n-rate");
     if (rate) {
@@ -1031,6 +1040,7 @@ const statusContentHTML = `{{define "content"}}
   <div class="card"><div class="card-label">通過</div><div class="card-value passed" id="n-passed">{{.Passed}}</div></div>
   <div class="card"><div class="card-label">ブロック</div><div class="card-value blocked" id="n-blocked">{{.Blocked}}</div></div>
   <div class="card"><div class="card-label">エラー</div><div class="card-value error" id="n-errors">{{.Errored}}</div></div>
+  <div class="card"><div class="card-label">キャンセル</div><div class="card-value canceled" id="n-canceled">{{.Canceled}}</div></div>
   <div class="card"><div class="card-label">ブロック率</div><div class="card-value" id="n-rate">{{.BlockRate}}</div></div>
 </div>
 

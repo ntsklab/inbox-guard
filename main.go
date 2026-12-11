@@ -44,6 +44,15 @@ func releaseSlot(slots chan struct{}) {
 	<-slots
 }
 
+// proxyOutcome carries the result of proxying back to the request handler so
+// the status page records each request exactly once with its final state.
+type proxyOutcome struct {
+	failed   bool
+	canceled bool
+}
+
+const proxyOutcomeKey contextKey = "proxyOutcome"
+
 func main() {
 	cfg, err := loadConfig()
 	if err != nil {
@@ -51,6 +60,10 @@ func main() {
 		os.Exit(1)
 	}
 	logger := slog.New(slog.NewJSONHandler(os.Stderr, &slog.HandlerOptions{Level: cfg.logLevel}))
+
+	statusStore := newStatusStore(Version)
+	statusStore.aggregateDNS = cfg.statusAggDNS
+	statusStore.metricsPort = cfg.metricsPort
 
 	chain := buildFilterChain(cfg)
 
@@ -81,17 +94,25 @@ func main() {
 		req.Host = originalHost
 	}
 	proxy.ErrorHandler = func(w http.ResponseWriter, r *http.Request, err error) {
-		logger.Warn("proxy error", "err", err)
+		canceled := errors.Is(err, context.Canceled)
+		if out, ok := r.Context().Value(proxyOutcomeKey).(*proxyOutcome); ok {
+			out.failed = true
+			out.canceled = canceled
+		}
 		untrackProxied()
+		if canceled {
+			trackCanceled()
+			logger.Debug("proxy canceled", "err", err, "path", r.URL.Path)
+			// The client is gone; there is nobody to write a response to.
+			return
+		}
 		trackError()
+		logger.Warn("proxy error", "err", err, "path", r.URL.Path)
 		w.WriteHeader(http.StatusBadGateway)
 	}
 
 	mux := http.NewServeMux()
 	slots := make(chan struct{}, cfg.maxConcurrent)
-	statusStore := newStatusStore(Version)
-	statusStore.aggregateDNS = cfg.statusAggDNS
-	statusStore.metricsPort = cfg.metricsPort
 	recordError := func(r *http.Request, reason string) {
 		statusStore.record(recvEvent{
 			Time:   time.Now(),
@@ -188,9 +209,7 @@ func main() {
 		if blocked {
 			event.Status = eventBlocked
 			event.Reason = reason
-		}
-		statusStore.record(event)
-		if blocked {
+			statusStore.record(event)
 			// Message bodies may contain DMs or PII: log them at debug only.
 			logger.Debug("blocked.body", "raw", string(bodyBytes))
 			logger.Info("blocked",
@@ -226,8 +245,22 @@ func main() {
 		)
 		r.Body = io.NopCloser(bytes.NewBuffer(bodyBytes))
 		r.ContentLength = int64(len(bodyBytes))
+
+		outcome := &proxyOutcome{}
+		r = r.WithContext(context.WithValue(r.Context(), proxyOutcomeKey, outcome))
 		trackProxied()
 		proxy.ServeHTTP(w, r)
+
+		// Record the request exactly once with the result of the proxy call.
+		switch {
+		case outcome.canceled:
+			event.Status = eventCanceled
+			event.Reason = "client_canceled"
+		case outcome.failed:
+			event.Status = eventError
+			event.Reason = "proxy_error"
+		}
+		statusStore.record(event)
 	})
 
 	handler := metricsMiddleware(mux)

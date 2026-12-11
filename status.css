@@ -219,6 +219,12 @@ th.num {
   white-space: nowrap;
 }
 
+.canceled {
+  color: var(--color-neutral-solid-gray-600);
+  font-weight: 700;
+  white-space: nowrap;
+}
+
 .mono {
   font-family: var(--font-family-mono);
   font-size: calc(14 / 16 * 1rem);

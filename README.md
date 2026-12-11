@@ -14,7 +14,7 @@ Runs as a reverse proxy in front of `/inbox`. Filters messages before they reach
 - **Silent drop (soft)** or **explicit reject (block)** modes
 - **Zero dependencies** — standard library only, ~5MB Docker image (from scratch)
 - **Health check** endpoint at `/health`
-- **Prometheus-compatible metrics** at `/metrics` on a separate port (`METRICS_PORT`, default `9090`; not exposed on the public endpoint)
+- **Prometheus-compatible metrics** at `/metrics` on a separate port (`METRICS_PORT`, default `9090`; not exposed on the public endpoint). Sender cancellations are reported separately as `inbox_guard_requests_canceled_total`, so they do not inflate the error counter.
 - **Status page** on the metrics port: receive counts, per-activity-type breakdown, block reasons, top domains/actors, a 24-hour view, and a bounded in-memory summary of recent activities
 - **Real-time log** over Server-Sent Events (`/events`) with automatic reconnect; the page falls back to a 15-second refresh without JavaScript
 - **Responsive, DADS-based UI** using the Digital Agency Design System design tokens (vendored, MIT)
@@ -137,7 +137,7 @@ never on the public inbox port:
 | `GET /events` | Server-Sent Events stream of new activities, merged across all pods (15s heartbeat) |
 | `GET /metrics` | Prometheus text format |
 
-It shows totals, pass/block/error counts, the block rate, a per-activity-type
+It shows totals, pass/block/error/cancel counts, the block rate, a per-activity-type
 breakdown, block reasons, top source domains and actors, the last 24 hours, and
 the most recent activities.
 
