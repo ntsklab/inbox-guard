@@ -1,7 +1,7 @@
 # Stage 1: Build
 # The digest is pinned for reproducible builds and bumped by
 # .github/workflows/base-update.yml when the 1.26-alpine image changes.
-FROM golang:1.26-alpine@sha256:d34389256c71ba781b9caf896befc399bc5327885fe91de8d3edf449a6c04b2c AS builder
+FROM golang:1.26-alpine@sha256:4d2cf55d41880773be5cf6ad35fbdd53d3555d44e476a7892594482eac973bbe AS builder
 WORKDIR /src
 COPY go.mod ./
 RUN go mod download
