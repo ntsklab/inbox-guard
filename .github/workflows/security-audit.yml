@@ -27,7 +27,7 @@ jobs:
       - run: go vet ./...
 
       - name: Security lint (gosec)
-        uses: golangci/golangci-lint-action@v9
+        uses: golangci/golangci-lint-action@v10
         with:
           version: latest
           # Run gosec only; static analyzers (vet, tests) live elsewhere.
